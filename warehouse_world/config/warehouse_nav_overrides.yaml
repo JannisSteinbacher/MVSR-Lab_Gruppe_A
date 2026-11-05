@@ -1,0 +1,95 @@
+# Warehouse TurtleBot3 Burger overrides for the INSTALLED Jazzy Nav2 defaults.
+# The navigation launch merges this YAML with nav2_bringup/params/nav2_params.yaml
+# on every start. No Nav2 package files are modified.
+amcl:
+  ros__parameters:
+    scan_topic: /scan
+    base_frame_id: base_footprint
+    odom_frame_id: odom
+    global_frame_id: map
+    robot_model_type: nav2_amcl::DifferentialMotionModel
+    set_initial_pose: true
+    initial_pose:
+      x: 0.0
+      y: 0.0
+      z: 0.0
+      yaw: 0.0
+    min_particles: 300
+    max_particles: 1500
+
+bt_navigator:
+  ros__parameters:
+    global_frame: map
+    robot_base_frame: base_link
+    odom_topic: /odom
+
+controller_server:
+  ros__parameters:
+    enable_stamped_cmd_vel: true
+    controller_frequency: 15.0
+    # Burger: conservative initial tuning; adjust for your floor and obstacles.
+    FollowPath:
+      vx_max: 0.20
+      vx_min: -0.08
+      vy_max: 0.0
+      wz_max: 1.2
+      ax_max: 0.8
+      ax_min: -0.8
+      az_max: 1.5
+
+behavior_server:
+  ros__parameters:
+    enable_stamped_cmd_vel: true
+    robot_base_frame: base_link
+    global_frame: map
+    local_frame: odom
+    max_rotational_vel: 1.2
+
+velocity_smoother:
+  ros__parameters:
+    enable_stamped_cmd_vel: true
+    max_velocity: [0.20, 0.0, 1.2]
+    min_velocity: [-0.08, 0.0, -1.2]
+    max_accel: [0.8, 0.0, 1.5]
+    max_decel: [-0.8, 0.0, -1.5]
+    odom_topic: /odom
+
+collision_monitor:
+  ros__parameters:
+    enable_stamped_cmd_vel: true
+    base_frame_id: base_footprint
+    odom_frame_id: odom
+    cmd_vel_in_topic: cmd_vel_smoothed
+    cmd_vel_out_topic: cmd_vel
+    scan:
+      topic: /scan
+
+local_costmap:
+  local_costmap:
+    ros__parameters:
+      global_frame: odom
+      robot_base_frame: base_link
+      robot_radius: 0.12
+      width: 3
+      height: 3
+      resolution: 0.05
+      voxel_layer:
+        scan:
+          topic: /scan
+      inflation_layer:
+        inflation_radius: 0.40
+        cost_scaling_factor: 3.0
+
+global_costmap:
+  global_costmap:
+    ros__parameters:
+      global_frame: map
+      robot_base_frame: base_link
+      robot_radius: 0.12
+      resolution: 0.05
+      obstacle_layer:
+        scan:
+          topic: /scan
+      inflation_layer:
+        inflation_radius: 0.40
+        cost_scaling_factor: 3.0
