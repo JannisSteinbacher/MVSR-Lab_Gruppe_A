@@ -1,2 +1,35 @@
 # VS Code C/C++ browse cache (large, regenerated)
 .vscode/browse.vc.db*
+.vscode/ipch/
+
+# ROS 2 / colcon build artifacts (wherever the workspace is built)
+build/
+install/
+log/
+
+# ROS bags and logs
+*.bag
+*.db3
+*.mcap
+rosbag2_*/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# C/C++ / CMake leftovers from in-source builds
+CMakeCache.txt
+CMakeFiles/
+compile_commands.json
+*.o
+*.so
+
+# Gazebo / editor / OS cruft
+*.log
+*.swp
+*~
+.DS_Store
