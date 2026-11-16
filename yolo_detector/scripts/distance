@@ -1,0 +1,4 @@
+#!/usr/bin/env python3
+from yolo_detector.distance_node import main
+
+main()
