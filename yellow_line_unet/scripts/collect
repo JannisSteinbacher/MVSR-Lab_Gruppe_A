@@ -1,0 +1,4 @@
+#!/usr/bin/env python3
+from yellow_line_unet.collect_node import main
+
+main()

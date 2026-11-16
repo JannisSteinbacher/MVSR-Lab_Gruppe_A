@@ -21,6 +21,7 @@ from launch.actions import (
 from launch.event_handlers import OnProcessExit
 from launch.events import Shutdown
 from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
@@ -175,6 +176,16 @@ def generate_launch_description():
         output='screen',
     )
 
+    rviz = Node(
+        package='rviz2',
+        executable='rviz2',
+        name='rviz2',
+        arguments=['-d', LaunchConfiguration('rviz_config')],
+        parameters=[{'use_sim_time': True}],
+        condition=IfCondition(LaunchConfiguration('rviz')),
+        output='screen',
+    )
+
     # Do not spawn on a fixed timer: wait until the entire original warehouse
     # (including marker 8 AND its motion node) is actually ready.
     readiness_script = os.path.join(warehouse_share, 'launch', 'warehouse_wait.py')
@@ -196,7 +207,7 @@ def generate_launch_description():
     def after_warehouse(event, context):
         if event.returncode == 0:
             return [LogInfo(msg='Warehouse und Marker 8 bereit: starte TurtleBot-ROS-Nodes und Spawn.'),
-                    robot_state_publisher, robot_bridge, image_bridge, spawn_robot]
+                    robot_state_publisher, robot_bridge, image_bridge, spawn_robot, rviz]
         return [EmitEvent(event=Shutdown(reason='Warehouse nicht rechtzeitig bereit.'))]
 
     def after_spawn(event, context):
@@ -218,6 +229,11 @@ def generate_launch_description():
         DeclareLaunchArgument('robot_yaw', default_value='3.14159'),
         DeclareLaunchArgument('startup_timeout', default_value='120.0',
                               description='Failure deadline in seconds, not a fixed delay.'),
+        DeclareLaunchArgument('rviz', default_value='true',
+                              description='Start RViz together with the robot.'),
+        DeclareLaunchArgument('rviz_config',
+                              default_value=os.path.join(warehouse_share, 'config',
+                                                         'turtlebot_camera.rviz')),
         SetEnvironmentVariable(name='GZ_SIM_RESOURCE_PATH', value=resources),
         RegisterEventHandler(OnProcessExit(target_action=wait_warehouse,
                                            on_exit=after_warehouse)),
