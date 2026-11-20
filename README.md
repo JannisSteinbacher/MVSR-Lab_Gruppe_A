@@ -8,10 +8,11 @@ ROS-2-Workspace für **Ubuntu 24.04**, **ROS 2 Jazzy** und **Gazebo Harmonic**. 
 ## Projektstruktur
 
 ```
-MVSR-Lab/                     # wird als ros2_ws/src geklont
-├── warehouse_world/          # Gazebo-Welt, TurtleBot, SLAM, Nav2 (ament_cmake)
-├── yellow_line_unet/         # U-Net: Daten sammeln, trainieren, live erkennen (ament_python)
-├── yolo_detector/            # YOLO-Personenerkennung + Entfernung (ament_python)
+MVSR-Lab/                     # wird als ros2_ws geklont (colcon-Workspace)
+├── src/
+│   ├── warehouse_world/      # Gazebo-Welt, TurtleBot, SLAM, Nav2 (ament_cmake)
+│   ├── yellow_line_unet/     # U-Net: Daten sammeln, trainieren, live erkennen (ament_python)
+│   └── yolo_detector/        # YOLO-Personenerkennung + Entfernung (ament_python)
 └── Theory/                   # Unterlagen zum Lab
 ```
 
@@ -20,13 +21,12 @@ MVSR-Lab/                     # wird als ros2_ws/src geklont
 ### 0. Repo klonen
 
 ```bash
-mkdir -p ~/ros2_ws
-git clone -b eli https://github.com/JannisSteinbacher/MVSR-Lab.git ~/ros2_ws/src
+git clone -b eli https://github.com/JannisSteinbacher/MVSR-Lab.git ~/ros2_ws
 ```
 
 ### 1. ROS 2 und Simulation
 
-Die ausführliche Anleitung (ROS-Apt-Repository, Pakete, `rosdep`) steht in [warehouse_world/README.md](warehouse_world/README.md). Zusätzlich brauchen die beiden Erkennungspakete:
+Die ausführliche Anleitung (ROS-Apt-Repository, Pakete, `rosdep`) steht in [src/warehouse_world/README.md](src/warehouse_world/README.md). Zusätzlich brauchen die beiden Erkennungspakete:
 
 ```bash
 sudo apt install -y ros-jazzy-cv-bridge ros-jazzy-vision-msgs ros-jazzy-message-filters
@@ -99,7 +99,7 @@ ros2 launch yolo_detector yolo.launch.py
 
 Ergebnisse ansehen: `ros2 run rqt_image_view rqt_image_view` oder in RViz eine *Camera*-Anzeige auf `/yellow_lines/overlay`, `/yolo/overlay` bzw. `/yolo/distance_overlay` setzen.
 
-Kartierung mit SLAM Toolbox und Navigation mit Nav2 sind in der [Warehouse-README](warehouse_world/README.md) beschrieben.
+Kartierung mit SLAM Toolbox und Navigation mit Nav2 sind in der [Warehouse-README](src/warehouse_world/README.md) beschrieben.
 
 ## Paket `yellow_line_unet`
 
