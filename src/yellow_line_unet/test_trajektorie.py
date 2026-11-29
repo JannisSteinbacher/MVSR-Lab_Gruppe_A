@@ -1,17 +1,15 @@
 #!/usr/bin/env python3
-"""Offline-Test der Trajektoriensuche (LaneFinder.find aus spur_folgen.py) an Bildern.
+"""Offline-Test der Wegsuche (skelett.find_way, wie in spur_folgen.py) an Bildern.
 
-Kein ROS nötig. Für jedes Bild wird eine Maske besorgt, LaneFinder.find() aufgerufen
-und das Ergebnis angezeigt: links Kamerabild mit Maske + zurückprojizierter Mittellinie,
-rechts die Vogelperspektive (draw_debug wie in der Node).
+Kein ROS nötig. Für jedes Bild wird eine Maske besorgt, der Weg gesucht und das Ergebnis
+angezeigt: links Kamerabild mit Maske + zurückprojiziertem Weg, rechts die Draufsicht
+(Skelett grau, Weg orange mit Kreisen, Kreuzung rot, Ausgänge bunt).
 
 Beispiele:
-  python3 test_trajektorie.py                                  # alle Bilder aus data/images, Masken aus data/masks
+  python3 test_trajektorie.py                                  # alle Bilder aus data/test/images, Masken aus data/test/masks
   python3 test_trajektorie.py data/images/1794420028122.png    # ein Bild
-  python3 test_trajektorie.py data/test/images --track         # Aufnahme von: collect -p test:=true
   python3 test_trajektorie.py data/images --source hsv         # Maske per HSV-Schwelle
   python3 test_trajektorie.py data/images --source unet        # Maske vom trainierten U-Net
-  python3 test_trajektorie.py data/images --track              # Tracking zwischen Bildern (wie live)
   python3 test_trajektorie.py data/images --out /tmp/ergebnis  # ohne Fenster, Bilder speichern
 
 Tasten im Fenster: Leertaste/n/→ = weiter, b/← = zurück, s = speichern, q/Esc = beenden
@@ -26,9 +24,9 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, 'yellow_line_unet'))
-from spur_folgen import LaneFinder, corner_kind, draw_debug, pure_pursuit  # noqa: E402
-from common import hsv_yellow_mask  # noqa: E402
-from kreise import circle_tree, draw_circles  # noqa: E402
+from spur_folgen import Draufsicht  # noqa: E402
+from skelett import draw_way, find_way  # noqa: E402
+from common import hsv_yellow_mask, merge_pillars, pillar_mask  # noqa: E402
 
 
 def list_images(path):
@@ -41,17 +39,18 @@ def list_images(path):
 
 
 class MaskSource:
-    """Liefert zu einem Kamerabild die Binärmaske (0/255)."""
+    """Liefert zu einem Kamerabild (Linienmaske, Säulenmaske), jeweils 0/255."""
 
     def __init__(self, kind, mask_dir, model_path, threshold):
         self.kind, self.mask_dir, self.threshold = kind, mask_dir, threshold
         if kind == 'unet':
             import torch
-            from common import build_model, to_tensor
+            from common import build_model, model_classes, to_tensor
             self.torch, self.to_tensor = torch, to_tensor
             self.dev = 'cuda' if torch.cuda.is_available() else 'cpu'
-            self.model = build_model(encoder_weights=None)
-            self.model.load_state_dict(torch.load(model_path, map_location=self.dev))
+            state = torch.load(model_path, map_location=self.dev)
+            self.model = build_model(encoder_weights=None, classes=model_classes(state))
+            self.model.load_state_dict(state)
             self.model.to(self.dev).eval()
 
     def __call__(self, img_path, bgr):
@@ -59,19 +58,23 @@ class MaskSource:
             # Ist die Eingabe selbst schon eine Maske (z. B. data/masks/x.png)?
             if bgr.ndim == 3 and np.array_equal(bgr[..., 0], bgr[..., 2]) and \
                     set(np.unique(bgr[..., 0])) <= {0, 255}:
-                return bgr[..., 0].copy()
-            m = cv2.imread(os.path.join(self.mask_dir, os.path.basename(img_path)), 0)
+                return bgr[..., 0].copy(), np.zeros(bgr.shape[:2], np.uint8)
+            name = os.path.basename(img_path)
+            m = cv2.imread(os.path.join(self.mask_dir, name), 0)
             if m is None:
                 raise FileNotFoundError(f'keine Maske zu {img_path} in {self.mask_dir} '
                                         f'(--source hsv oder unet verwenden)')
-            return m
+            # Säulen-Label aus dem Nachbarordner "pillars", sonst per Farbschwelle.
+            p = cv2.imread(os.path.join(os.path.dirname(self.mask_dir), 'pillars', name), 0)
+            return m, (p if p is not None else pillar_mask(bgr))
         if self.kind == 'hsv':
-            return hsv_yellow_mask(bgr)
+            return hsv_yellow_mask(bgr), pillar_mask(bgr)
         with self.torch.no_grad():
             x = self.torch.from_numpy(self.to_tensor(bgr))[None].to(self.dev)
-            prob = self.torch.sigmoid(self.model(x))[0, 0].cpu().numpy()
-        prob = cv2.resize(prob, (bgr.shape[1], bgr.shape[0]))
-        return (prob > self.threshold).astype(np.uint8) * 255
+            prob = self.torch.sigmoid(self.model(x))[0].cpu().numpy()   # (C, H, W)
+        size = (bgr.shape[1], bgr.shape[0])
+        out = [(cv2.resize(c, size) > self.threshold).astype(np.uint8) * 255 for c in prob]
+        return out[0], (out[1] if len(out) > 1 else np.zeros_like(out[0]))
 
 
 def overlay_mask(bgr, mask):
@@ -81,63 +84,46 @@ def overlay_mask(bgr, mask):
     return out
 
 
-def draw_in_camera(img, lf, res, lookahead):
-    """Mittellinie und Kanten aus der Draufsicht ins Kamerabild zurückprojizieren."""
-    if res is None:
-        return img
-    Minv = np.linalg.inv(lf.M)
+def draw_in_camera(img, view, way):
+    """Weg und Ausgänge aus der Draufsicht ins Kamerabild zurückprojizieren."""
+    Minv = np.linalg.inv(view.M)
 
-    def poly_line(poly, lo, hi, color, th):
-        xs = np.linspace(lo, hi, 50)
-        pts = np.float32([[lf.y_to_col(np.polyval(poly, x)), (lf.x_max - x) * lf.s]
-                          for x in xs]).reshape(-1, 1, 2)
-        pts = cv2.perspectiveTransform(pts, Minv).astype(np.int32)
-        cv2.polylines(img, [pts], False, color, th, cv2.LINE_AA)
-
-    lo, hi = res['x_range']
-    for side, color in ((res['left'], (255, 0, 0)), (res['right'], (0, 0, 255))):
-        if side:
-            poly_line(side['poly'], lo, hi, color, 2)
-    poly_line(res['poly'], lo, hi, (0, 255, 0), 3)
-    la = float(np.clip(lookahead, lo, hi))
-    p = np.float32([[[lf.y_to_col(np.polyval(res['poly'], la)), (lf.x_max - la) * lf.s]]])
-    u, v = cv2.perspectiveTransform(p, Minv)[0, 0]
-    cv2.circle(img, (int(u), int(v)), 8, (0, 255, 255), 2)
+    def line(pts, color, th):
+        if len(pts) > 1:
+            p = np.float32(pts[:, ::-1]).reshape(-1, 1, 2)          # (col, row)
+            cv2.polylines(img, [cv2.perspectiveTransform(p, Minv).astype(np.int32)], False,
+                          color, th, cv2.LINE_AA)
+    line(way['path'], (0, 140, 255), 3)
+    for ex in way['exits']:
+        line(ex, (255, 0, 255), 2)
     return img
 
 
-def describe(res, lookahead, cam_x):
-    if res is None:
-        return 'keine Spur gefunden'
-    a, b = res['poly']
-    k, y = pure_pursuit(res['poly'], lookahead, cam_x, res['x_range'])
-    s = (f'Mitte: Y = {a:+.3f}*X {b:+.3f}  (Winkel {np.degrees(np.arctan(a)):+.1f}°, '
-         f'Versatz {b:+.2f} m)  X {res["x_range"][0]:.2f}..{res["x_range"][1]:.2f} m  '
-         f'L={"ja" if res["left"] else "-"} R={"ja" if res["right"] else "-"}  '
-         f'k={k:+.3f} y_la={y:+.2f}')
-    c = res['corner']
-    if c:
-        s += (f'\n    Ecke bei {c["x"]:.2f} m: linke Kante biegt ab nach {c["left_turn"]}, '
-              f'rechte Kante nach {c["right_turn"]} -> {corner_kind(c)}')
+def describe(way, view, cam_x):
+    if len(way['path']) < 2:
+        return 'kein Weg'
+    end = view.px_to_base(way['path'][-1], cam_x)[0]
+    s = f'Weg {len(way["path"])} Punkte, Ende bei x={end[0]:.2f} y={end[1]:+.2f} m'
+    if way['node'] is not None:
+        c = view.px_to_base(way['node'], cam_x)[0]
+        s += f', Kreuzung bei x={c[0]:.2f} y={c[1]:+.2f} m mit {len(way["exits"])} Ausgängen'
     return s
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('input', nargs='?', default=os.path.join(HERE, 'data', 'images'),
-                    help='Bild oder Ordner (Standard: data/images)')
+    ap.add_argument('input', nargs='?', default=os.path.join(HERE, 'data', 'test', 'images'),
+                    help='Bild oder Ordner (Standard: data/test/images)')
     ap.add_argument('--source', choices=('mask', 'hsv', 'unet'), default='mask',
                     help='Woher die Maske kommt (Standard: gelabelte Maske aus --mask-dir)')
     ap.add_argument('--mask-dir', help='Ordner mit den Masken (Standard: "masks" neben dem '
                     'Bildordner, also data/images -> data/masks, data/test/images -> data/test/masks)')
     ap.add_argument('--model', default=os.path.join(HERE, 'models', 'yellow_lines_unet.pt'))
     ap.add_argument('--threshold', type=float, default=0.5)
-    ap.add_argument('--track', action='store_true',
-                    help='LaneFinder zwischen Bildern behalten (center_poly/Spurbreite wie live)')
-    ap.add_argument('--kreise', action='store_true',
-                    help='Prototyp: Weg aus einbeschriebenen Kreisen zusätzlich einzeichnen')
     ap.add_argument('--out', help='Ordner: Ergebnisbilder speichern statt Fenster anzeigen')
+    ap.add_argument('--keine-pfeiler', action='store_true',
+                    help='Säulen nicht als Linie zählen (detect macht es standardmäßig)')
     # Gleiche Standardwerte wie die ROS-Parameter in spur_folgen.py
     ap.add_argument('--cam-height', type=float, default=0.21)
     ap.add_argument('--cam-pitch', type=float, default=0.0)
@@ -147,10 +133,7 @@ def main():
     ap.add_argument('--x-max', type=float, default=3.0)
     ap.add_argument('--y-range', type=float, default=1.5)
     ap.add_argument('--px-per-m', type=int, default=100)
-    ap.add_argument('--lane-width', type=float, default=1.2)
-    ap.add_argument('--min-width', type=float, default=0.7)
-    ap.add_argument('--max-width', type=float, default=2.0)
-    ap.add_argument('--lookahead', type=float, default=1.2)
+    ap.add_argument('--min-radius', type=float, default=0.39)
     args = ap.parse_args()
 
     if args.mask_dir is None:
@@ -163,7 +146,7 @@ def main():
     if args.out:
         os.makedirs(args.out, exist_ok=True)
 
-    lf = None
+    view = None
     i, found = 0, 0
     while 0 <= i < len(files):
         path = files[i]
@@ -172,47 +155,37 @@ def main():
             print(f'{path}: nicht lesbar')
             i += 1
             continue
-        mask = source(path, bgr)
+        mask, pillars = source(path, bgr)
+        if not args.keine_pfeiler:
+            mask = merge_pillars(mask, pillars)[0]   # wie detect: Säule an Linie = Linie
         h, w = mask.shape[:2]
+        if view is None or view.img_size != (w, h):
+            view = Draufsicht(w, h, args.cam_height, args.cam_pitch, args.hfov, args.x_min,
+                              args.x_max, args.y_range, args.px_per_m)
+            view.img_size = (w, h)
+        way = find_way(view, view.warp(mask, nearest=True) > 127, args.min_radius)
+        found += way['node'] is not None
 
-        if lf is None or not args.track or lf._img_size != (w, h):
-            lf = LaneFinder(w, h, args.cam_height, args.cam_pitch, args.hfov, args.x_min,
-                            args.x_max, args.y_range, args.px_per_m, args.lane_width,
-                            args.min_width, args.max_width)
-            lf._img_size = (w, h)
-        res = lf.find(mask)
-        found += res is not None
-
-        info = describe(res, args.lookahead, args.cam_x)
+        info = describe(way, view, args.cam_x)
         print(f'[{i + 1}/{len(files)}] {os.path.basename(path)}: {info}')
 
-        # Bild zusammensetzen: Kamera | Vogelperspektive (auf gleiche Höhe skaliert)
-        cam = draw_in_camera(overlay_mask(bgr, mask), lf, res, args.lookahead)
-        bird = draw_debug(lf, res, lf.warp(overlay_mask(bgr, mask)), args.lookahead,
-                          info.split('\n')[0][:45] if res else 'keine Spur')
-        if args.kreise:
-            tree = circle_tree(lf, lf.warp(mask, nearest=True) > 127, res, robot_x=-args.cam_x)
-            draw_circles(bird, tree)
-            if tree:
-                parts = []
-                for k, br in enumerate(tree):
-                    von = '' if br['parent'] is None else f' (von Ast {br["parent"]})'
-                    parts.append(f'Ast {k}{von}: {br["dir"]}, {len(br["path"])} Kreise')
-                print('    Kreise: ' + ', '.join(parts))
-            else:
-                print('    Kreise: kein Weg')
+        # Bild zusammensetzen: Kamera | Draufsicht (auf gleiche Höhe skaliert)
+        cam = draw_in_camera(overlay_mask(bgr, mask), view, way)
+        bird = view.warp(overlay_mask(bgr, mask))
+        bird[~view.valid] //= 3
+        draw_way(bird, way, s=view.s)
         scale = h / bird.shape[0]
         bird = cv2.resize(bird, (int(bird.shape[1] * scale), h), interpolation=cv2.INTER_NEAREST)
-        view = np.hstack([cam, bird])
-        cv2.putText(view, f'{i + 1}/{len(files)} {os.path.basename(path)}', (5, h - 10),
+        frame = np.hstack([cam, bird])
+        cv2.putText(frame, f'{i + 1}/{len(files)} {os.path.basename(path)}', (5, h - 10),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
 
         if args.out:
-            cv2.imwrite(os.path.join(args.out, os.path.basename(path)), view)
+            cv2.imwrite(os.path.join(args.out, os.path.basename(path)), frame)
             i += 1
             continue
 
-        cv2.imshow('Trajektorie', view)
+        cv2.imshow('Trajektorie', frame)
         key = cv2.waitKeyEx(0)
         if key in (ord('q'), 27) or cv2.getWindowProperty('Trajektorie', cv2.WND_PROP_VISIBLE) < 1:
             break
@@ -220,13 +193,13 @@ def main():
             i = max(0, i - 1)
         elif key == ord('s'):
             name = os.path.splitext(os.path.basename(path))[0] + '_trajektorie.png'
-            cv2.imwrite(name, view)
+            cv2.imwrite(name, frame)
             print(f'    gespeichert: {os.path.abspath(name)}')
         else:
             i += 1
 
     cv2.destroyAllWindows()
-    print(f'Spur gefunden in {found} Auswertungen')
+    print(f'Kreuzung erkannt in {found} Bildern')
 
 
 if __name__ == '__main__':

@@ -15,7 +15,7 @@ from rclpy.node import Node                  # Basisklasse für ROS2-Nodes
 from rclpy.qos import qos_profile_sensor_data  # "best effort"-QoS, passend zu Kamera-Publishern
 from sensor_msgs.msg import Image            # ROS-Nachrichtentyp für Bilder
 
-from yellow_line_unet.common import IMAGE_DIR, MASK_DIR, hsv_yellow_mask
+from yellow_line_unet.common import IMAGE_DIR, MASK_DIR, PILLAR_DIR, hsv_yellow_mask, pillar_mask
 
 
 class Collector(Node):
@@ -31,6 +31,7 @@ class Collector(Node):
         # Zielordner anlegen, falls sie noch nicht existieren.
         os.makedirs(IMAGE_DIR, exist_ok=True)
         os.makedirs(MASK_DIR, exist_ok=True)
+        os.makedirs(PILLAR_DIR, exist_ok=True)
         self.bridge = CvBridge()  # Konverter ROS-Image -> NumPy-Array
         self.last = 0.0           # Zeitpunkt des zuletzt gespeicherten Bildes
         # Zähler beginnt bei der Anzahl schon vorhandener Bilder (nur fürs Logging).
@@ -59,6 +60,7 @@ class Collector(Node):
         # PNG ist verlustfrei; wichtig für die Maske (JPEG würde Zwischenwerte erzeugen).
         cv2.imwrite(os.path.join(IMAGE_DIR, name), bgr)
         cv2.imwrite(os.path.join(MASK_DIR, name), mask)
+        cv2.imwrite(os.path.join(PILLAR_DIR, name), pillar_mask(bgr))   # Säulen-Label
         self.count += 1
         # Alle 20 Bilder eine Fortschrittsmeldung.
         if self.count % 20 == 0:

@@ -19,6 +19,7 @@ PKG_DIR = os.environ.get('YELLOW_LINE_UNET_DIR',
 DATA_DIR = os.path.join(PKG_DIR, 'data')          # Wurzel der Trainingsdaten
 IMAGE_DIR = os.path.join(DATA_DIR, 'images')      # Kamerabilder (BGR-PNG)
 MASK_DIR = os.path.join(DATA_DIR, 'masks')        # Labels: gleiche Dateinamen, 0 = Hintergrund, 255 = Linie
+PILLAR_DIR = os.path.join(DATA_DIR, 'pillars')    # Säulen-Labels: gleiche Dateinamen, 255 = Säule
 MODEL_PATH = os.path.join(PKG_DIR, 'models', 'yellow_lines_unet.pt')  # Gewichte des trainierten Netzes
 
 # ---------------------------------------------------------------------------
@@ -28,6 +29,8 @@ MODEL_PATH = os.path.join(PKG_DIR, 'models', 'yellow_lines_unet.pt')  # Gewichte
 # Das U-Net halbiert die Auflösung 5x (2^5 = 32); sonst passen die Skip-Connections
 # beim Hochskalieren nicht mehr zusammen.
 NET_W, NET_H = 320, 256
+# Ausgangskanäle des U-Net: 0 = Linie, 1 = Säule.
+CLASSES = 2
 
 # ---------------------------------------------------------------------------
 # HSV-Farbbereich für die automatischen Labels
@@ -41,6 +44,18 @@ NET_W, NET_H = 320, 256
 # V (Helligkeit) >= 60: auch Linien im Schatten werden noch erkannt
 HSV_LOW = (24, 180, 60)
 HSV_HIGH = (27, 255, 255)
+
+# ---------------------------------------------------------------------------
+# Säulen
+# ---------------------------------------------------------------------------
+# Die gelb-braunen Säulen (H 17-21, S fast immer 255) verdecken Bodenlinien. Das U-Net
+# erkennt sie bewusst nicht als Linie; hinter einer Säule entsteht dann eine Lücke in der
+# Linie, durch die die Wegsuche einen Schein-Ausgang findet. Deshalb werden Säulen per
+# Farbe erkannt und zählen als Linie, wenn sie eine Linie berühren (merge_pillars).
+# S >= 200: Kartons (H~19, S~85-165) fallen raus.
+PILLAR_LOW = (17, 200, 40)
+PILLAR_HIGH = (21, 255, 255)
+PILLAR_MIN_AREA = 1500   # px im 640x480-Bild; kleinere Flecken sind keine Säule
 
 # ---------------------------------------------------------------------------
 # Normalisierung
@@ -68,14 +83,19 @@ def hsv_yellow_mask(bgr, low=HSV_LOW, high=HSV_HIGH):
     return mask  # uint8, gleiche Größe wie das Eingangsbild
 
 
-def build_model(encoder_weights='imagenet'):
+def model_classes(state_dict):
+    """Anzahl Ausgangskanäle eines gespeicherten Modells (ältere Modelle: 1 = nur Linie)."""
+    return int(state_dict['segmentation_head.0.weight'].shape[0])
+
+
+def build_model(encoder_weights='imagenet', classes=CLASSES):
     # Import erst hier, damit collect/relabel auch ohne PyTorch-Pakete laufen.
     import segmentation_models_pytorch as smp
     # U-Net mit ResNet18-Encoder:
     #   encoder_weights='imagenet' -> vortrainierte Gewichte (fürs Training)
     #   encoder_weights=None       -> leeres Netz (für detect; Gewichte werden danach geladen)
-    #   in_channels=3 -> RGB-Eingang, classes=1 -> ein Logit pro Pixel ("Linie ja/nein")
-    return smp.Unet('resnet18', encoder_weights=encoder_weights, in_channels=3, classes=1)
+    #   in_channels=3 -> RGB-Eingang, classes=2 -> zwei Logits pro Pixel (Linie, Säule)
+    return smp.Unet('resnet18', encoder_weights=encoder_weights, in_channels=3, classes=classes)
 
 
 def to_tensor(bgr):
@@ -86,3 +106,36 @@ def to_tensor(bgr):
     x = (rgb.astype(np.float32) / 255.0 - MEAN) / STD
     # 5) HWC (Höhe, Breite, Kanal) -> CHW, das Format, das PyTorch erwartet
     return x.transpose(2, 0, 1)
+
+
+def remove_small(mask, min_area=PILLAR_MIN_AREA):
+    """Zusammenhängende Flecken unter min_area Pixeln entfernen (Maske 0/255)."""
+    _, lab, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    keep = np.flatnonzero(stats[:, cv2.CC_STAT_AREA] >= min_area)
+    return np.isin(lab, keep[keep > 0]).astype(np.uint8) * 255   # 0 = Hintergrund
+
+
+def pillar_mask(bgr, low=PILLAR_LOW, high=PILLAR_HIGH):
+    """Automatisches Säulen-Label: Maske 0/255 per Farbschwelle, kleine Flecken entfernt."""
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, np.array(low), np.array(high))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))  # Flecken füllen
+    return remove_small(mask)
+
+
+def merge_pillars(line_mask, pillar, touch_px=5):
+    """Säulen, die eine Linie berühren (Abstand <= touch_px), zählen als Linie.
+    Alle anderen Säulen werden ignoriert. pillar: Säulenmaske 0/255 (U-Net oder Label).
+
+    Rückgabe: (Linien + berührende Säulen, berührende Säulen), jeweils 0/255."""
+    if pillar.shape != line_mask.shape:
+        pillar = cv2.resize(pillar, (line_mask.shape[1], line_mask.shape[0]),
+                            interpolation=cv2.INTER_NEAREST)
+    pillar = remove_small(pillar)
+    _, lab = cv2.connectedComponents(pillar, connectivity=8)
+    k = 2 * touch_px + 1
+    near = cv2.dilate(line_mask, np.ones((k, k), np.uint8)) > 0
+    ids = np.unique(lab[near & (pillar > 0)])
+    touching = np.isin(lab, ids[ids > 0]).astype(np.uint8) * 255
+    return np.maximum(line_mask, touching), touching

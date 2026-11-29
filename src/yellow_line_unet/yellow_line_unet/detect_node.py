@@ -19,7 +19,7 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data  # "best effort"-QoS wie beim Kamera-Publisher
 from sensor_msgs.msg import CameraInfo, Image
 
-from yellow_line_unet.common import MODEL_PATH, build_model, to_tensor
+from yellow_line_unet.common import MODEL_PATH, build_model, merge_pillars, model_classes, to_tensor
 
 
 class Detector(Node):
@@ -35,11 +35,17 @@ class Detector(Node):
         # Ab welcher Wahrscheinlichkeit ein Pixel als Linie zählt.
         # Höher = weniger Fehlalarme, aber Linien können lückenhaft werden.
         self.threshold = self.declare_parameter('threshold', 0.5).value
+        # Säulen, die eine Linie berühren, als Linie ausgeben (sonst Lücke hinter der Säule).
+        # Braucht ein Modell mit Säulen-Kanal (2 Klassen).
+        self.pillars = self.declare_parameter('pfeiler', True).value
         self.dev = 'cuda' if torch.cuda.is_available() else 'cpu'  # GPU, falls vorhanden
-        # Netz ohne vortrainierte Gewichte bauen (kein Download nötig) ...
-        self.model = build_model(encoder_weights=None)
-        # ... und dann die trainierten Gewichte laden.
-        self.model.load_state_dict(torch.load(model_path, map_location=self.dev))
+        # Gewichte laden; die Anzahl Klassen steht im Modell (1 = nur Linie, 2 = Linie + Säule).
+        state = torch.load(model_path, map_location=self.dev)
+        self.classes = model_classes(state)
+        # Netz ohne vortrainierte Gewichte bauen (kein Download nötig) und Gewichte setzen.
+        self.model = build_model(encoder_weights=None, classes=self.classes)
+        self.model.load_state_dict(state)
+        self.pillars = self.pillars and self.classes > 1
         self.model.to(self.dev).eval()  # eval(): Auswertemodus (BatchNorm fixiert)
         self.bridge = CvBridge()
         # Ausgänge: Binärmaske (1 Kanal) und Kamerabild mit eingefärbten Linien.
@@ -55,7 +61,8 @@ class Detector(Node):
         self.pub_info = self.create_publisher(CameraInfo, '/yellow_lines/camera_info', 10)
         self.create_subscription(CameraInfo, info_topic, self.pub_info.publish,
                                  qos_profile_sensor_data)
-        self.get_logger().info(f'Loaded {model_path} on {self.dev}, listening on {topic}')
+        self.get_logger().info(f'Loaded {model_path} on {self.dev} ({self.classes} Klassen, '
+                               f'Säulen {"an" if self.pillars else "aus"}), listening on {topic}')
 
     @torch.no_grad()  # nur Inferenz: keine Gradienten -> schneller, weniger Speicher
     def on_image(self, msg):
@@ -64,18 +71,27 @@ class Detector(Node):
         # Gleiche Vorverarbeitung wie im Training; [None] fügt die Batch-Dimension hinzu:
         # (3, H, W) -> (1, 3, H, W).
         x = torch.from_numpy(to_tensor(bgr))[None].to(self.dev)
-        # Netz liefert Logits (1, 1, H, W); Sigmoid -> Wahrscheinlichkeiten 0..1;
-        # [0, 0] nimmt das eine Bild / den einen Kanal -> 2D-Array (256 x 320).
-        prob = torch.sigmoid(self.model(x))[0, 0].cpu().numpy()
-        # Zurück auf die Originalgröße der Kamera (cv2.resize erwartet (Breite, Höhe)).
-        prob = cv2.resize(prob, (bgr.shape[1], bgr.shape[0]))
+        # Netz liefert Logits (1, C, H, W); Sigmoid -> Wahrscheinlichkeiten 0..1;
+        # [0] nimmt das eine Bild -> (C, 256, 320), Kanal 0 = Linie, 1 = Säule.
+        prob = torch.sigmoid(self.model(x))[0].cpu().numpy()
+        size = (bgr.shape[1], bgr.shape[0])  # Originalgröße (cv2.resize erwartet (Breite, Höhe))
         # Schwellwert -> Binärmaske 0/255.
-        mask = (prob > self.threshold).astype(np.uint8) * 255
+        mask = (cv2.resize(prob[0], size) > self.threshold).astype(np.uint8) * 255
+        lines = mask > 0
+        if self.pillars:
+            # Säulen, die eine Linie berühren, zählen als Linie (siehe common.merge_pillars).
+            pil = (cv2.resize(prob[1], size) > self.threshold).astype(np.uint8) * 255
+            mask, touching = merge_pillars(mask, pil)
 
         # Overlay: Linienpixel zu 40 % Original + 60 % Magenta (BGR 255,0,255) mischen.
         # Magenta, weil es sich deutlich von Gelb abhebt.
         overlay = bgr.copy()
-        overlay[mask > 0] = (0.4 * overlay[mask > 0] + 0.6 * np.array([255, 0, 255])).astype(np.uint8)
+        overlay[lines] = (0.4 * overlay[lines] + 0.6 * np.array([255, 0, 255])).astype(np.uint8)
+        if self.pillars:
+            # Säulen: orange = zählt als Linie (berührt eine), grau = ignoriert.
+            t, o = touching > 0, (pil > 0) & (touching == 0)
+            overlay[t] = (0.4 * overlay[t] + 0.6 * np.array([0, 140, 255])).astype(np.uint8)
+            overlay[o] = (0.5 * overlay[o] + 0.5 * np.array([128, 128, 128])).astype(np.uint8)
 
         # NumPy -> ROS-Image.
         m = self.bridge.cv2_to_imgmsg(mask, 'mono8')

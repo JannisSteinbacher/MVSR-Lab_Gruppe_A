@@ -1,4 +1,7 @@
-"""Train the U-Net on data/images + data/masks and save models/yellow_lines_unet.pt.
+"""Train the U-Net on data/images + data/masks (+ data/pillars) and save models/yellow_lines_unet.pt.
+
+Zwei Ausgangskanäle: 0 = Linie (data/masks), 1 = Säule (data/pillars, erzeugt mit
+"ros2 run yellow_line_unet relabel --nur-saeulen --with-test").
 
 ros2 run yellow_line_unet train --epochs 30
 ros2 run yellow_line_unet train --with-test   # zusätzlich data/test/images + data/test/masks
@@ -16,15 +19,15 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset  # Daten in Batches laden
 
-from yellow_line_unet.common import (DATA_DIR, IMAGE_DIR, MASK_DIR, MODEL_PATH, NET_H, NET_W,
-                                     build_model, to_tensor)
+from yellow_line_unet.common import (CLASSES, DATA_DIR, IMAGE_DIR, MASK_DIR, MODEL_PATH, NET_H,
+                                     NET_W, PILLAR_DIR, build_model, to_tensor)
 
 
 class LineDataset(Dataset):
     """Liefert (Bild-Tensor, Masken-Tensor)-Paare für PyTorch."""
 
     def __init__(self, names, augment):
-        self.names = names  # Liste von (Bildpfad, Maskenpfad)-Paaren
+        self.names = names  # Liste von (Bildpfad, Linienmaske, Säulenmaske)
         # Zufällige Veränderungen nur beim Training (augment=True), nicht bei der Validierung.
         # Jede Transformation wird mit Wahrscheinlichkeit p angewendet.
         self.aug = A.Compose([
@@ -43,31 +46,31 @@ class LineDataset(Dataset):
 
     def __getitem__(self, i):
         # Bild (BGR, 3 Kanäle) und Maske (1 Kanal, 0/255) zum i-ten Namen laden.
-        img_path, mask_path = self.names[i]
+        img_path, *mask_paths = self.names[i]
         img = cv2.imread(img_path)
-        mask = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
+        masks = [cv2.imread(p, cv2.IMREAD_GRAYSCALE) for p in mask_paths]   # Linie, Säule
         if self.aug:
-            # Bild und Maske *gemeinsam* transformieren, damit sie deckungsgleich bleiben.
-            # (Farbänderungen wirken nur aufs Bild, geometrische auf beide.)
-            out = self.aug(image=img, mask=mask)
-            img, mask = out['image'], out['mask']
+            # Bild und Masken *gemeinsam* transformieren, damit sie deckungsgleich bleiben.
+            # (Farbänderungen wirken nur aufs Bild, geometrische auf alle.)
+            out = self.aug(image=img, masks=masks)
+            img, masks = out['image'], list(out['masks'])
         x = to_tensor(img)  # skalieren + normalisieren + CHW (wie später in detect)
-        # Maske auf Netzgröße bringen; INTER_NEAREST, damit keine Zwischenwerte entstehen.
-        y = cv2.resize(mask, (NET_W, NET_H), interpolation=cv2.INTER_NEAREST)
-        # 0/255 -> 0.0/1.0 und Kanal-Dimension ergänzen: (H, W) -> (1, H, W).
-        y = (y > 127).astype(np.float32)[None]
+        # Masken auf Netzgröße bringen; INTER_NEAREST, damit keine Zwischenwerte entstehen.
+        # 0/255 -> 0.0/1.0, ein Kanal je Klasse: (CLASSES, H, W).
+        y = np.stack([cv2.resize(m, (NET_W, NET_H), interpolation=cv2.INTER_NEAREST) > 127
+                      for m in masks]).astype(np.float32)
         return torch.from_numpy(x), torch.from_numpy(y)
 
 
 def dice_loss(logits, target, eps=1.0):
     # Logits -> Wahrscheinlichkeiten 0..1.
     p = torch.sigmoid(logits)
-    # Überlappung von Vorhersage und Label, pro Bild summiert (über Kanal, H, W).
-    inter = (p * target).sum((1, 2, 3))
+    # Überlappung von Vorhersage und Label, pro Bild und Klasse summiert (über H, W).
+    inter = (p * target).sum((2, 3))
     # Dice = 2*Überlappung / (Summe Vorhersage + Summe Label); 1 = perfekt.
-    # eps verhindert Division durch 0 bei Bildern ganz ohne Linie.
-    # Loss = 1 - Dice, gemittelt über den Batch.
-    return 1 - ((2 * inter + eps) / (p.sum((1, 2, 3)) + target.sum((1, 2, 3)) + eps)).mean()
+    # eps verhindert Division durch 0 bei Bildern ganz ohne Linie/Säule.
+    # Loss = 1 - Dice, gemittelt über Batch und Klassen.
+    return 1 - ((2 * inter + eps) / (p.sum((2, 3)) + target.sum((2, 3)) + eps)).mean()
 
 
 def main():
@@ -83,18 +86,26 @@ def main():
     args, _ = ap.parse_known_args()
 
     # --- Daten finden und aufteilen ---
-    # Nur Bilder, zu denen auch eine Maske existiert.
-    dirs = [(IMAGE_DIR, MASK_DIR)]
+    # Nur Bilder, zu denen Linien- und Säulenmaske existieren.
+    dirs = [(IMAGE_DIR, MASK_DIR, PILLAR_DIR)]
     if args.with_test:
-        dirs.append((os.path.join(DATA_DIR, 'test', 'images'),
-                     os.path.join(DATA_DIR, 'test', 'masks')))
-    names = []
-    for img_dir, mask_dir in dirs:
+        t = os.path.join(DATA_DIR, 'test')
+        dirs.append(tuple(os.path.join(t, d) for d in ('images', 'masks', 'pillars')))
+    names, missing = [], 0
+    for img_dir, mask_dir, pil_dir in dirs:
         if not os.path.isdir(img_dir):
             continue
-        names += [(os.path.join(img_dir, n), os.path.join(mask_dir, n))
-                  for n in sorted(os.listdir(img_dir))
-                  if n.endswith('.png') and os.path.exists(os.path.join(mask_dir, n))]
+        for n in sorted(os.listdir(img_dir)):
+            if not n.endswith('.png') or not os.path.exists(os.path.join(mask_dir, n)):
+                continue
+            if not os.path.exists(os.path.join(pil_dir, n)):
+                missing += 1
+                continue
+            names.append((os.path.join(img_dir, n), os.path.join(mask_dir, n),
+                          os.path.join(pil_dir, n)))
+    if missing:
+        print(f'{missing} Bilder ohne Säulen-Label übersprungen '
+              f'(erzeugen mit: ros2 run yellow_line_unet relabel --nur-saeulen --with-test)')
     if len(names) < 10:
         raise SystemExit(f'Only {len(names)} image/mask pairs in {IMAGE_DIR} - collect more first.')
     # Mit festem Seed 0 mischen -> bei jedem Lauf dieselbe Aufteilung (vergleichbare Ergebnisse).
@@ -137,7 +148,8 @@ def main():
 
         # --- Validierungsphase ---
         model.eval()  # Auswertemodus (BatchNorm fixiert)
-        vl, inter, union = 0.0, 0.0, 0.0
+        vl = 0.0
+        inter, union = np.zeros(CLASSES), np.zeros(CLASSES)
         with torch.no_grad():  # keine Gradienten nötig -> schneller, weniger Speicher
             for x, y in val_dl:
                 x, y = x.to(dev), y.to(dev)
@@ -145,13 +157,13 @@ def main():
                 vl += (bce(logits, y) + dice_loss(logits, y)).item() * len(x)
                 # logit > 0 entspricht Wahrscheinlichkeit > 0.5 -> binäre Vorhersage.
                 pred = (logits > 0).float()
-                inter += (pred * y).sum().item()             # Pixel: Vorhersage UND Label
-                union += ((pred + y) > 0).float().sum().item()  # Pixel: Vorhersage ODER Label
+                inter += (pred * y).sum((0, 2, 3)).cpu().numpy()               # UND, je Klasse
+                union += ((pred + y) > 0).float().sum((0, 2, 3)).cpu().numpy()  # ODER, je Klasse
         tl /= len(train_names)  # mittlerer Loss pro Bild
         vl /= len(val_names)
-        # IoU (Intersection over Union) über alle Val-Bilder; 1.0 = perfekt.
-        # Keine Linie in Vorhersage und Label -> per Definition 1.0.
-        iou = inter / union if union else 1.0
+        # IoU (Intersection over Union) je Klasse über alle Val-Bilder; 1.0 = perfekt.
+        # Nichts in Vorhersage und Label -> per Definition 1.0.
+        iou = np.where(union > 0, inter / np.maximum(union, 1), 1.0)
         tag = ''
         # Nur speichern, wenn das Modell auf den Val-Daten besser ist als bisher
         # -> am Ende liegt das beste, nicht das letzte Modell auf der Platte.
@@ -159,7 +171,8 @@ def main():
             best = vl
             torch.save(model.state_dict(), MODEL_PATH)  # nur die Gewichte, nicht die Klasse
             tag = '  -> saved'
-        print(f'epoch {epoch:3d}  train {tl:.4f}  val {vl:.4f}  IoU {iou:.3f}{tag}')
+        print(f'epoch {epoch:3d}  train {tl:.4f}  val {vl:.4f}  '
+              f'IoU Linie {iou[0]:.3f}  Säule {iou[1]:.3f}{tag}')
 
     print(f'Best model: {MODEL_PATH}')
 
