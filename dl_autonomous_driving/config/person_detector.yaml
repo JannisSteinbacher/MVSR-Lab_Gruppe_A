@@ -1,0 +1,40 @@
+person_detector:
+  ros__parameters:
+    # COCO-pretrained YOLO11 "small" model (9.4 M parameters). Trade-off
+    # between accuracy and speed: clearly more accurate than the nano model,
+    # still far faster than the 20 Hz camera on a GPU. A bare file name is
+    # resolved against share/dl_autonomous_driving/models/.
+    model: yolo11s.pt
+
+    # Minimum detection confidence. 0.4 suppresses most false positives on
+    # warehouse shelves while keeping the partially visible (legs-only)
+    # persons close to the robot.
+    confidence_threshold: 0.4
+
+    # IoU threshold of non-maximum suppression. 0.5 merges duplicate boxes
+    # of the same person; persons rarely overlap strongly in this world.
+    iou_threshold: 0.5
+
+    # Network input size. 640 equals the camera width, so the image is not
+    # down-scaled and small, distant persons keep their full resolution.
+    image_size: 640
+
+    # Inference device: "" = automatic (GPU if available, else CPU),
+    # or e.g. "cpu", "cuda:0".
+    device: ""
+
+    # Height of the camera optical centre above the floor in metres: the
+    # camera is mounted 0.20 m above base_link (warehouse_with_turtlebot
+    # launch file, CAM_Z) and the robot model rests 0.010 m above the floor
+    # (Gazebo model pose z = 0.010, same as the URDF base_joint).
+    camera_height: 0.21
+
+    # Camera pitch in radians (REP 103: positive = looking down). The Burger
+    # rests slightly tilted back on its caster ball: at standstill Gazebo
+    # reports a rotation of -0.0124 rad (0.71 deg nose up) about the robot's
+    # y axis. This shifts the horizon ~7 px downwards, which without
+    # compensation underestimates distances by 30-40 %.
+    camera_pitch: -0.0124
+
+    image_topic: /camera/image_raw
+    camera_info_topic: /camera/camera_info
