@@ -27,6 +27,7 @@ setup(
     entry_points={
         'console_scripts': [
             'person_detector = dl_autonomous_driving.person_detector_node:main',
+            'person_stop = dl_autonomous_driving.person_stop_node:main',
         ],
     },
 )

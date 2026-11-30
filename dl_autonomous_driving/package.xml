@@ -14,12 +14,16 @@
   <exec_depend>rclpy</exec_depend>
   <exec_depend>sensor_msgs</exec_depend>
   <exec_depend>vision_msgs</exec_depend>
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>nav_msgs</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
   <exec_depend>cv_bridge</exec_depend>
   <exec_depend>ament_index_python</exec_depend>
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
   <exec_depend>rqt_image_view</exec_depend>
   <exec_depend>warehouse_world</exec_depend>
+  <exec_depend>yellow_line_unet</exec_depend>
   <exec_depend>python3-numpy</exec_depend>
   <!-- torch / ultralytics are not available via rosdep; they are installed
        into the repository's virtual environment by install.sh. -->
