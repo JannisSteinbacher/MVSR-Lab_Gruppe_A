@@ -35,3 +35,6 @@ compile_commands.json
 *.swp
 *~
 .DS_Store
+
+# Downloaded / trained model weights (fetched by install.sh)
+dl_autonomous_driving/models/*.pt
