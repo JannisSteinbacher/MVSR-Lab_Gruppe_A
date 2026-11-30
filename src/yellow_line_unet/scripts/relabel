@@ -1,0 +1,7 @@
+#!/usr/bin/env python3
+# Startskript für "ros2 run yellow_line_unet relabel".
+# Bewusst ein einfaches Skript mit "env python3" statt eines setuptools-Entry-Points,
+# damit der Python-Interpreter der aktiven conda-Umgebung (mit PyTorch usw.) benutzt wird.
+from yellow_line_unet.relabel import main  # eigentliche Logik steckt im Modul
+
+main()

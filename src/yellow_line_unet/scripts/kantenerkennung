@@ -1,0 +1,5 @@
+#!/usr/bin/env python3
+# Startskript für "ros2 run yellow_line_unet kantenerkennung" (nutzt das python3 der aktiven conda-Umgebung).
+from yellow_line_unet.kantenerkennung import main
+
+main()
