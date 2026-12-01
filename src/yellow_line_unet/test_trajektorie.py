@@ -157,7 +157,7 @@ def main():
             continue
         mask, pillars = source(path, bgr)
         if not args.keine_pfeiler:
-            mask = merge_pillars(mask, pillars)[0]   # wie detect: Säule an Linie = Linie
+            mask = merge_pillars(mask, pillars)[0]   # wie detect: Säule = Linie
         h, w = mask.shape[:2]
         if view is None or view.img_size != (w, h):
             view = Draufsicht(w, h, args.cam_height, args.cam_pitch, args.hfov, args.x_min,
