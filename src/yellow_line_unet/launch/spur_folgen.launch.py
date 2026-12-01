@@ -5,13 +5,23 @@
   ros2 launch yellow_line_unet spur_folgen.launch.py drive:=false         # nur anschauen
   ros2 launch yellow_line_unet spur_folgen.launch.py seed:=42 v_max:=0.15
   ros2 launch yellow_line_unet spur_folgen.launch.py --show-args          # alle Parameter
+  ros2 launch yellow_line_unet spur_folgen.launch.py spawn_x:=2.0 spawn_y:=-3.0 spawn_yaw:=1.57
+
+Startpunkt: Sind spawn_x und spawn_y gesetzt, wird der Roboter in Gazebo vor dem Start der
+Nodes dorthin versetzt (Service /world/<world_name>/set_pose, kommt von warehouse_world).
+Ohne spawn_x/spawn_y bleibt er, wo er ist (Standard-Spawn: robot_x/robot_y im Warehouse-Launch).
 
 Die Standardwerte unten sind dieselben wie in spur_folgen.py bzw. detect_node.py.
 Wird dort ein Standardwert geändert, hier mitändern, sonst gilt der Wert von hier.
 Mit der conda-Umgebung "unet" starten (detect braucht PyTorch).
 """
+import math
+
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument
+from launch.actions import (DeclareLaunchArgument, EmitEvent, ExecuteProcess, LogInfo,
+                            OpaqueFunction, RegisterEventHandler)
+from launch.event_handlers import OnProcessExit
+from launch.events import Shutdown
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
@@ -61,7 +71,7 @@ DETECT = {
     'image_topic': ('/camera/image_raw', str, 'Kamerabild-Topic'),
     'camera_info_topic': ('/camera/camera_info', str, 'CameraInfo-Topic (wird weitergeleitet)'),
     'threshold': (0.5, float, 'Ab dieser Wahrscheinlichkeit zählt ein Pixel als Linie'),
-    'pfeiler': (True, bool, 'Säulen, die eine Linie berühren, als Linie ausgeben'),
+    'pfeiler': (True, bool, 'Säulen als Linie/Wand ausgeben'),
 }
 
 
@@ -77,12 +87,55 @@ def params(table):
             for name, (_, t, _) in table.items()}
 
 
-def generate_launch_description():
-    return LaunchDescription([
-        *declare(DETECT),
-        *declare(SPUR_FOLGEN),
+# Startpunkt in Gazebo; leer = Roboter nicht versetzen
+SPAWN = {
+    'spawn_x': ('', 'Startpunkt x in der Welt (m); leer = nicht versetzen'),
+    'spawn_y': ('', 'Startpunkt y in der Welt (m); leer = nicht versetzen'),
+    'spawn_z': ('0.02', 'Startpunkt z (m)'),
+    'spawn_yaw': ('0.0', 'Startrichtung (rad, 0 = +x, 1.57 = +y)'),
+    'world_name': ('warehouse', 'Gazebo-Weltname (für /world/<name>/set_pose)'),
+    'robot_name': ('turtlebot3_burger', 'Name des Roboters in Gazebo'),
+}
+
+
+def configure(context):
+    arg = lambda name: LaunchConfiguration(name).perform(context).strip()
+    nodes = [
         Node(package='yellow_line_unet', executable='detect', output='screen',
              parameters=[params(DETECT)]),
         Node(package='yellow_line_unet', executable='spur_folgen', output='screen',
              parameters=[params(SPUR_FOLGEN)]),
+    ]
+    if not arg('spawn_x') and not arg('spawn_y'):
+        return nodes
+    if not (arg('spawn_x') and arg('spawn_y')):
+        raise RuntimeError('spawn_x und spawn_y müssen beide gesetzt sein.')
+
+    x, y, z, yaw = (float(arg(n)) for n in ('spawn_x', 'spawn_y', 'spawn_z', 'spawn_yaw'))
+    request = (f'{{entity: {{name: "{arg("robot_name")}", type: 2}}, '   # type 2 = MODEL
+               f'pose: {{position: {{x: {x}, y: {y}, z: {z}}}, '
+               f'orientation: {{z: {math.sin(yaw / 2)}, w: {math.cos(yaw / 2)}}}}}}}')
+    # Erst versetzen, dann die Nodes starten: sonst würde spur_folgen einen Weg vom alten
+    # Ort speichern. Odometrie stört das Versetzen nicht, sie wird nur relativ benutzt.
+    move = ExecuteProcess(
+        cmd=['ros2', 'service', 'call', f'/world/{arg("world_name")}/set_pose',
+             'ros_gz_interfaces/srv/SetEntityPose', request],
+        output='screen', name='spawn_robot')
+
+    def after_move(event, context):
+        if event.returncode == 0:
+            return [LogInfo(msg=f'Roboter versetzt nach x={x}, y={y}, yaw={yaw}.'), *nodes]
+        return [EmitEvent(event=Shutdown(reason='Roboter konnte nicht versetzt werden '
+                                                '(läuft der Warehouse-Launch?).'))]
+
+    return [RegisterEventHandler(OnProcessExit(target_action=move, on_exit=after_move)), move]
+
+
+def generate_launch_description():
+    return LaunchDescription([
+        *declare(DETECT),
+        *declare(SPUR_FOLGEN),
+        *[DeclareLaunchArgument(name, default_value=d, description=desc)
+          for name, (d, desc) in SPAWN.items()],
+        OpaqueFunction(function=configure),
     ])

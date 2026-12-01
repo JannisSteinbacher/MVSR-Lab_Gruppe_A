@@ -13,7 +13,7 @@ setup(
         ('share/' + package_name + '/launch', ['launch/spur_folgen.launch.py']),
         # Plain scripts with '#!/usr/bin/env python3' so the active conda env is used.
         ('lib/' + package_name, ['scripts/collect', 'scripts/train', 'scripts/detect', 'scripts/relabel',
-                                   'scripts/kantenerkennung', 'scripts/spur_folgen']),
+                                   'scripts/spur_folgen']),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
