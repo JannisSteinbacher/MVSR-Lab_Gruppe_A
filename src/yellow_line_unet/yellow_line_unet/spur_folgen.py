@@ -26,8 +26,9 @@ Ablauf pro Kamerabild:
      (< `wall_tol`) und ist dahinter keine Linie zu sehen, wird eine Wand vermutet. Taucht
      beim Näherkommen hinter diesen Enden auf `wall_look` m keine neue Linie auf (ganzer
      Bereich gesehen, mind. `wall_time` s), fährt der Roboter bis `wall_stop` m vor die
-     Linienenden, dreht um 180° und folgt dann wieder der Spur. Solange eine Wand vermutet
-     wird, werden keine Kreuzungen gespeichert.
+     Linienenden, dreht um 180° und folgt dann wieder der Spur. Steht er dabei mind.
+     `wall_time` s still (kein Weg mehr, z.B. Querlinie oder Ecke), reicht der sichtbare Teil
+     hinter den Enden. Solange eine Wand vermutet wird, werden keine Kreuzungen gespeichert.
 
 Fahren: eigener Thread (20 Hz), unabhängig von der Bildverarbeitung. Pure Pursuit auf dem
 geglätteten Weg, Krümmung tiefpassgefiltert, Beschleunigung begrenzt.
@@ -422,6 +423,12 @@ def main():
                     c = self.wall_cand = None                   # dahinter doch eine Linie
                 elif x + a['look'] <= self.view.x_max:
                     c['full'] = True                            # alles dahinter gesehen
+                elif c.get('odo') is None or self.odometer - c['odo'] > 0.05:
+                    c['odo'], c['still'] = self.odometer, t     # fährt noch, näher kommt mehr ins Bild
+                elif t - c['still'] >= self.wall_time:
+                    # Steht still (kein Weg mehr, z.B. Querlinie oder Ecke): näher kommt er
+                    # nicht, das Sichtbare hinter den Enden (find_wall: mind. min_look) muss reichen.
+                    c['full'] = True
             if wall is not None:
                 pos = base_to_odom(np.array([[wall['x'] + self.cam_x, 0.0]]), self.pose)[0]
                 if c is None or np.hypot(*(pos - c['pos'])) > 0.5:

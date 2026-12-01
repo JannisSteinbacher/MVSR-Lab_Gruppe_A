@@ -51,7 +51,9 @@ HSV_HIGH = (27, 255, 255)
 # Die gelb-braunen Säulen (H 17-21, S fast immer 255) verdecken Bodenlinien. Das U-Net
 # erkennt sie bewusst nicht als Linie; hinter einer Säule entsteht dann eine Lücke in der
 # Linie, durch die die Wegsuche einen Schein-Ausgang findet. Deshalb werden Säulen per
-# Farbe erkannt und zählen als Linie, wenn sie eine Linie berühren (merge_pillars).
+# Farbe erkannt und zählen immer als Linie/Wand (merge_pillars). Früher nur, wenn sie im
+# Kamerabild eine Linie berührten; das hing aber vom Blickwinkel ab: Beim Vorbeifahren
+# wurde eine Säule plötzlich ignoriert, ihre Fläche galt als freier Boden und der Weg sprang.
 # S >= 200: Kartons (H~19, S~85-165) fallen raus.
 PILLAR_LOW = (17, 200, 40)
 PILLAR_HIGH = (21, 255, 255)
@@ -124,18 +126,13 @@ def pillar_mask(bgr, low=PILLAR_LOW, high=PILLAR_HIGH):
     return remove_small(mask)
 
 
-def merge_pillars(line_mask, pillar, touch_px=5):
-    """Säulen, die eine Linie berühren (Abstand <= touch_px), zählen als Linie.
-    Alle anderen Säulen werden ignoriert. pillar: Säulenmaske 0/255 (U-Net oder Label).
+def merge_pillars(line_mask, pillar):
+    """Alle Säulen (ab PILLAR_MIN_AREA) zählen als Linie, der Roboter kann nicht hindurch.
+    pillar: Säulenmaske 0/255 (U-Net oder Label).
 
-    Rückgabe: (Linien + berührende Säulen, berührende Säulen), jeweils 0/255."""
+    Rückgabe: (Linien + Säulen, verwendete Säulen), jeweils 0/255."""
     if pillar.shape != line_mask.shape:
         pillar = cv2.resize(pillar, (line_mask.shape[1], line_mask.shape[0]),
                             interpolation=cv2.INTER_NEAREST)
     pillar = remove_small(pillar)
-    _, lab = cv2.connectedComponents(pillar, connectivity=8)
-    k = 2 * touch_px + 1
-    near = cv2.dilate(line_mask, np.ones((k, k), np.uint8)) > 0
-    ids = np.unique(lab[near & (pillar > 0)])
-    touching = np.isin(lab, ids[ids > 0]).astype(np.uint8) * 255
-    return np.maximum(line_mask, touching), touching
+    return np.maximum(line_mask, pillar), pillar
