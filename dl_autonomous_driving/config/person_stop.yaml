@@ -1,0 +1,83 @@
+person_stop:
+  ros__parameters:
+    # Reference numbers from the warehouse world and the robot:
+    #   crossing walker 1.35 m/s, looping walker 1.0 m/s (actor waypoints),
+    #   robot at most 0.22 m/s, braking 0.5 m/s^2 -> 0.05 m / 0.45 s,
+    #   camera 60 deg horizontal FOV, about 7 detections/s in the simulation.
+
+    # Drive on only after the corridor was free for this long (s). Prevents
+    # stop-and-go when a prediction flickers at the corridor edge.
+    release_delay: 0.5
+
+    # Fail-safe: stop if the detector sends nothing for this long (s). Gazebo
+    # sometimes delivers no camera frame for more than 1 s; persons moving
+    # during such a gap are covered by the track prediction.
+    detection_timeout: 3.0
+
+    # cmd_in_topic / cmd_out_topic are set by autonomous_driving.launch.py,
+    # which also remaps the lane follower's output.
+
+    # Wheel odometry of the robot (not the simulator's ground-truth pose).
+    odom_topic: /odom
+
+    corridor:
+      # Corridor length ahead of base_link (m): covers the distance driven
+      # within the horizon (0.22 m/s * 1.5 s = 0.33 m) plus braking (0.05 m)
+      # with a margin, and stays inside the well-observed range of the camera.
+      length: 1.0
+      # Half width (m): robot half width 0.09 + person radius 0.25 + 0.11
+      # margin. Slightly wider than the half lane width (0.39 m), so a person
+      # standing right next to the lane does not block, one on the lane does.
+      half_width: 0.45
+      # Prediction horizon (s): the system needs ~0.2 s from image to command
+      # and 0.45 s to brake, i.e. 0.65 s; 1.5 s gives more than twice that.
+      # In 1.5 s the crossing walker covers 2 m, i.e. persons up to ~2.5 m to
+      # the side of the corridor that walk towards it are considered.
+      horizon: 1.5
+      # Prediction step (s): the crossing walker moves 0.135 m per step,
+      # clearly less than the corridor width, so no crossing is skipped.
+      time_step: 0.1
+      # Safety margin = sigma_factor * position standard deviation, capped at
+      # max_margin (m). Uncertain (new or out-of-view) tracks get more space,
+      # but never more than ~half a step, otherwise everyone would block.
+      sigma_factor: 1.0
+      max_margin: 0.3
+
+    tracker:
+      # Spectral density of the white-noise acceleration (m^2/s^3). Walkers
+      # move at constant speed between waypoints and turn quickly at them;
+      # 1.0 lets the velocity change by ~1 m/s within about a second.
+      process_noise: 1.0
+      # Velocity uncertainty of a new track (m/s): covers the fastest walker.
+      initial_speed_sigma: 1.5
+      # Association gate: chi-square 99 % quantile for 2 degrees of freedom.
+      gate: 9.21
+      # Detections before a track is trusted (~0.4 s at 7 detections/s).
+      # Only trusted tracks are kept when they are not detected.
+      confirm_hits: 3
+      # Images in a row in which a visible track may be missing before it is
+      # deleted (YOLO occasionally misses a person in a single frame).
+      max_misses: 3
+      # A trusted track that left the camera view is predicted for this long
+      # (s). The crossing walker needs 0.7 s to cross the corridor and turns
+      # around every ~2.6 s, so after 3 s the prediction is no longer useful.
+      coast_time: 3.0
+
+    camera:
+      # Camera position in front of base_link (m), from the robot model.
+      camera_x: 0.08
+      # Range (m, from the camera) in which the detector reliably finds a
+      # person. Closer, only the legs are visible; farther, the person is too
+      # small. Outside this range (or the field of view) a missing detection
+      # does not delete a track.
+      near_limit: 0.3
+      max_range: 8.0
+      # Persons within the outer 10 % of the image width are often cut off
+      # and missed, so they also count as "not visible".
+      edge_factor: 0.9
+      # Floor position noise (m): sigma_min + growth * distance (lateral) or
+      # distance^2 (forward). A 2 px error of the box bottom moves the
+      # projected point by about 0.03 m * distance^2 at 0.21 m camera height.
+      sigma_min: 0.05
+      sigma_forward_growth: 0.03
+      sigma_lateral_growth: 0.02
