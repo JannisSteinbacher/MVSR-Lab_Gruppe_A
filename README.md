@@ -70,12 +70,16 @@ MVSR-Lab/
 │   │   ├── person_tracker.py         Kalman tracking of persons in the odom frame
 │   │   ├── camera_model.py           detection -> floor position + uncertainty, field of view
 │   │   ├── corridor.py               path prediction vs. driving corridor
+│   │   ├── stairs_crossing.py        stairs special case: wait before the walker's line
+│   │   ├── person_at_stairs_node.py  node: stairs detector -> is the walker at the stairs?
+│   │   ├── person_at_stairs.py       image logic of person_at_stairs (zones, direction)
 │   │   ├── odometry.py               pose buffer for delayed image time stamps
 │   │   ├── stop_logic.py             STOP/DRIVE hysteresis and fail-safe
 │   │   └── visualization.py          debug overlay, status label, bird's-eye view
 │   ├── config/
 │   │   ├── person_detector.yaml      detector parameters incl. justification
-│   │   └── person_stop.yaml          stop/tracking parameters incl. justification
+│   │   ├── person_stop.yaml          stop/tracking parameters incl. justification
+│   │   └── person_at_stairs.yaml     stairs detector parameters incl. justification
 │   ├── launch/
 │   │   ├── autonomous_driving.launch.py   full system
 │   │   └── person_detection.launch.py     simulation + person detector
@@ -237,6 +241,8 @@ arguments (all arguments: `--show-args`):
 | `stop_params_file` | `config/person_stop.yaml` | parameters of `person_stop` |
 | `params_file` | `config/person_detector.yaml` | parameters of the person detector |
 | `start_sim` | `true` | `false`: use an already running simulation |
+| `stairs` | `true` | `false`: no stairs special case (6.4) |
+| `stairs_params_file` | `config/person_at_stairs.yaml` | parameters of `person_at_stairs` |
 
 Example: `ros2 launch dl_autonomous_driving autonomous_driving.launch.py seed:=42 rviz:=false`
 
@@ -387,6 +393,55 @@ delay, camera geometry) are in
 | `/cmd_vel` (out) | `geometry_msgs/TwistStamped` | gated command to the robot |
 | `/person_stop/stop` (out) | `std_msgs/Bool` | true while stopped |
 | `/person_stop/status_image` (out) | `sensor_msgs/Image` | status label + bird's-eye view |
+| `/person_at_stairs/at_stairs` (in) | `std_msgs/Bool` | walker at the stairs (6.4) |
+| `/person_at_stairs/stairs_visible` (in) | `std_msgs/Bool` | stairs in view (6.4) |
+
+### 6.4 Special case at the stairs (`person_at_stairs`, `stairs_crossing`)
+
+**Problem.** Near the stairs, a walker crosses the lane back and forth. The
+normal corridor check (6.3) lets the robot creep closer to the walker's line
+with every pass (see the table in 7.).
+
+**Solution.** The robot waits in front of the walker's line and crosses once
+the camera shows the person at the stairs. No timing of the walker is used:
+
+1. **Person at the stairs?**
+   ([person_at_stairs.py](dl_autonomous_driving/dl_autonomous_driving/person_at_stairs.py),
+   node `person_at_stairs`). A YOLO11s fine-tuned on the warehouse stairs
+   (`models/yolo11s_stiegen.pt`, trained with `tools/stiegen_dataset.py`)
+   finds the stairs and its side of the image. The node reuses the person
+   boxes of `person_detector` and the line mask of `yellow_line_unet`. A
+   person whose image line to the robot crosses a yellow line is on the
+   stairs side or the other side; otherwise it is in the lane. The state
+   "person at the stairs" is set after 3 images on the stairs side, or when
+   a person walking towards the stairs leaves the image on that side. It is
+   kept while the person is out of view. This logic is ported unchanged
+   from `tools/person_bei_stiege.py`; on 4834 recorded images both give
+   identical results.
+2. **Where to wait**
+   ([stairs_crossing.py](dl_autonomous_driving/dl_autonomous_driving/stairs_crossing.py),
+   inside `person_stop`). After the stairs come into view, every crossing
+   of the robot's axis (= the middle of the lane) by a tracked person
+   within 3 m is stored in the odom frame as the crossing point. Once the
+   robot front is 0.5 m before it, `person_stop` holds.
+3. **When to go.** The robot drives on when the person arrives at the
+   stairs *while it is waiting at the line*. If the person is already at
+   the stairs when the robot gets there (seen when approaching from behind
+   the stairs: the normal check holds the robot far before the line), it
+   waits until the person has come back and gone to the stairs again.
+   When the stairs appear on the other side of the image (robot comes from
+   the other direction), the image logic resets its state. While crossing, persons out of view are not assumed to turn
+   around, and the normal corridor check stays active. If the person leaves
+   the stairs before the robot front reaches the line, the robot waits
+   again. Fallback: after 30 s of waiting the normal behaviour applies.
+
+Without the `person_at_stairs` node (`stairs:=false`) the robot behaves as
+in 6.3. The crossing point is drawn as a magenta line in the bird's-eye
+view; the status shows `stairs: approach / wait / pass`. Parameters and
+their justification: `stairs:` in
+[person_stop.yaml](dl_autonomous_driving/config/person_stop.yaml) and
+[person_at_stairs.yaml](dl_autonomous_driving/config/person_at_stairs.yaml).
+`/person_at_stairs/debug_image` shows zones and state.
 
 ## 7. Tests and evaluation
 
@@ -395,8 +450,9 @@ source setup_env.sh
 cd dl_autonomous_driving && python3 -m pytest test
 ```
 
-31 tests: floor projection, odometry, tracker, camera model, corridor, stop
-decision, plus `flake8` and `pep257` style checks.
+47 tests: floor projection, odometry, tracker, camera model, corridor, stop
+decision, stairs image logic and stairs state machine, plus `flake8` and
+`pep257` style checks.
 
 **Distance estimation**, validated against the scripted trajectory of
 `warehouse_walker` (for evaluation only; robot standing at its spawn pose,
@@ -432,7 +488,9 @@ These tests do not replace a test in the full Gazebo simulation (see 8.).
 
 **Driving decision**
 
-- [ ] **Crossing decision near a walker's line.** Once the robot is within
+- [ ] **Crossing decision near a walker's line.** First version for the
+  stairs walker in 6.4; still to be tested in the full Gazebo simulation.
+  Once the robot is within
   about 0.6 m of a walker's line, the camera no longer sees the line to the
   side. The robot then needs about 4 s to pass it, and the crossing walker
   can return within 4 s (see the table in 7.). Options: remember where

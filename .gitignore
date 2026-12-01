@@ -39,3 +39,12 @@ compile_commands.json
 # Downloaded / trained model weights (fetched by install.sh)
 dl_autonomous_driving/models/*.pt
 src/yellow_line_unet/notused/models/
+
+# Stiegen-Dataset und YOLO-Trainingsläufe (lokal erzeugt)
+datasets/
+runs/
+tools/*.mp4
+tools/__pycache__/
+
+# ROS-Bags (Kameraaufnahmen, groß)
+rosbag*/

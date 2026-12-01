@@ -1,0 +1,47 @@
+person_at_stairs:
+  ros__parameters:
+    # YOLO11s fine-tuned on the warehouse stairs (one class "stair"), trained
+    # with tools/stiegen_dataset.py. A bare file name is resolved against
+    # share/dl_autonomous_driving/models/.
+    model: yolo11s_stiegen.pt
+
+    # Minimum confidence of a stairs box. Same value as in
+    # tools/person_bei_stiege.py, where it was tested on recorded images.
+    confidence_threshold: 0.5
+
+    # Network input size = camera width (no down-scaling).
+    image_size: 640
+
+    # Inference device: "" = automatic (GPU if available), or "cpu", "cuda:0".
+    device: ""
+
+    # Mask and stairs box are combined with a detection message only if they
+    # come from a camera image at most this much older or newer (s). The
+    # robot moves at most 0.22 m in this time, so the lines hardly move.
+    max_age: 1.0
+
+    image_topic: /camera/image_raw
+    mask_topic: /yellow_lines/mask
+    detections_topic: /person_detector/detections
+
+    # --- Image logic (person_at_stairs.py) ---
+
+    # A person counts as next to the stairs if its foot point is at most this
+    # many person heights beside the stairs box (needed when the stairs lie
+    # across the view in front of the robot).
+    margin: 0.65
+    # Images in a row before a change counts (person to / away from the
+    # stairs, stairs on the other side). ~0.4 s at 7 detections/s.
+    confirm: 3
+    # Largest jump of a foot point between two images, as a share of the image
+    # width, to still be the same person. The crossing walker (1.35 m/s) moves
+    # ~0.2 m between images, ~0.15 of the width at 1 m distance.
+    track_dist: 0.25
+    # Forget a person not seen for this long (s).
+    track_memory: 2.0
+    # Sideways movement over the last 6 images, as a share of the image width,
+    # before a direction (towards / away from the stairs) is assigned.
+    min_shift: 0.03
+    # A box this close to the image border (share of the width) counts as
+    # leaving the image on that side.
+    edge: 0.05
