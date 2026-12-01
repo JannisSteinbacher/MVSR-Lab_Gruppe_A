@@ -35,7 +35,7 @@ class Detector(Node):
         # Ab welcher Wahrscheinlichkeit ein Pixel als Linie zählt.
         # Höher = weniger Fehlalarme, aber Linien können lückenhaft werden.
         self.threshold = self.declare_parameter('threshold', 0.5).value
-        # Säulen, die eine Linie berühren, als Linie ausgeben (sonst Lücke hinter der Säule).
+        # Säulen als Linie ausgeben (sonst Lücke hinter der Säule / Weg durch die Säule).
         # Braucht ein Modell mit Säulen-Kanal (2 Klassen).
         self.pillars = self.declare_parameter('pfeiler', True).value
         self.dev = 'cuda' if torch.cuda.is_available() else 'cpu'  # GPU, falls vorhanden
@@ -79,7 +79,7 @@ class Detector(Node):
         mask = (cv2.resize(prob[0], size) > self.threshold).astype(np.uint8) * 255
         lines = mask > 0
         if self.pillars:
-            # Säulen, die eine Linie berühren, zählen als Linie (siehe common.merge_pillars).
+            # Säulen zählen als Linie (siehe common.merge_pillars).
             pil = (cv2.resize(prob[1], size) > self.threshold).astype(np.uint8) * 255
             mask, touching = merge_pillars(mask, pil)
 
@@ -88,7 +88,7 @@ class Detector(Node):
         overlay = bgr.copy()
         overlay[lines] = (0.4 * overlay[lines] + 0.6 * np.array([255, 0, 255])).astype(np.uint8)
         if self.pillars:
-            # Säulen: orange = zählt als Linie (berührt eine), grau = ignoriert.
+            # Säulen: orange = zählt als Linie, grau = ignoriert (zu klein, < PILLAR_MIN_AREA).
             t, o = touching > 0, (pil > 0) & (touching == 0)
             overlay[t] = (0.4 * overlay[t] + 0.6 * np.array([0, 140, 255])).astype(np.uint8)
             overlay[o] = (0.5 * overlay[o] + 0.5 * np.array([128, 128, 128])).astype(np.uint8)

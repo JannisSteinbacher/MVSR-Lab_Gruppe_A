@@ -33,3 +33,4 @@ compile_commands.json
 *.swp
 *~
 .DS_Store
+src/yellow_line_unet/notused/models/
