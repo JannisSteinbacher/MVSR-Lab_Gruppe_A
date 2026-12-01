@@ -11,7 +11,9 @@ Includes, unchanged:
 
 The lane follower's /cmd_vel is remapped to /cmd_vel_lane; person_stop
 forwards it to /cmd_vel only while no tracked person is predicted to enter
-the driving corridor (parameters: config/person_stop.yaml). One
+the driving corridor (parameters: config/person_stop.yaml). At the stairs,
+person_stop also holds in front of the walker's line until person_at_stairs
+reports the walker at the stairs (stairs:=false switches this off). One
 rqt_image_view shows the camera with boxes, a STOP/DRIVE label and a
 bird's-eye view of corridor and tracks.
 
@@ -65,6 +67,18 @@ def generate_launch_description():
                      'cmd_out_topic': '/cmd_vel'}],
     )
 
+    # Special case at the stairs: without this node person_stop never holds
+    # for the stairs walker and behaves as before.
+    person_at_stairs = Node(
+        package='dl_autonomous_driving',
+        executable='person_at_stairs',
+        name='person_at_stairs',
+        output='screen',
+        parameters=[LaunchConfiguration('stairs_params_file'),
+                    {'use_sim_time': True}],
+        condition=IfCondition(LaunchConfiguration('stairs')),
+    )
+
     status_viewer = Node(
         package='rqt_image_view',
         executable='rqt_image_view',
@@ -82,8 +96,18 @@ def generate_launch_description():
             description='Parameters of person_stop (corridor, tracker)'),
         DeclareLaunchArgument('show_status', default_value='true',
                               description='Show camera with STOP/DRIVE label'),
+        DeclareLaunchArgument(
+            'stairs', default_value='true',
+            description='Wait at the stairs until the walker is there'),
+        DeclareLaunchArgument(
+            'stairs_params_file',
+            default_value=os.path.join(
+                get_package_share_directory('dl_autonomous_driving'),
+                'config', 'person_at_stairs.yaml'),
+            description='Parameters of person_at_stairs (stairs model)'),
         person_detection,
         lane_following,
         person_stop,
+        person_at_stairs,
         status_viewer,
     ])

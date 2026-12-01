@@ -63,6 +63,38 @@ person_stop:
       # around every ~2.6 s, so after 3 s the prediction is no longer useful.
       coast_time: 3.0
 
+    stairs:
+      # Special case at the stairs (stairs_crossing.py), active only while the
+      # person_at_stairs node runs. The robot waits in front of the line where
+      # a person crossed the lane and drives on once the camera reports the
+      # person at the stairs.
+
+      # Gap between the robot front and the point where the person crosses
+      # the middle of the lane while waiting (m).
+      wait_distance: 0.5
+      # Robot front ahead of base_link (m): Burger collision box 0.14 m long,
+      # centred 0.032 m behind base_link.
+      robot_front: 0.038
+      # Crossings farther ahead than this (from base_link, m) are not used:
+      # the floor position error grows with distance^2 (~0.3 m at 3 m). A
+      # later crossing, seen from closer, replaces an earlier one.
+      crossing_range: 3.0
+      # Hold only while the crossing point is at most this far beside the
+      # robot's axis (m): half lane width 0.39 m + margin. Farther, the lane
+      # has turned away from it.
+      lane_tolerance: 0.5
+      # Stairs mode ends if the stairs have not been seen for this long and no
+      # crossing point is known (s).
+      stairs_timeout: 10.0
+      # Back to normal once base_link is this far past the walker's line (m):
+      # robot rear 0.10 m + person radius 0.25 m + margin.
+      pass_distance: 0.4
+      # Give up waiting after this long (s) and fall back to the normal
+      # corridor check (e.g. stairs detector wrong, nobody at the stairs).
+      max_wait: 30.0
+      # Back to normal at the latest after this long in the pass phase (s).
+      max_pass_time: 10.0
+
     camera:
       # Camera position in front of base_link (m), from the robot model.
       camera_x: 0.08

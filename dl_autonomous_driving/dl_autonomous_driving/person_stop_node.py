@@ -12,12 +12,19 @@ Pipeline (see person_tracker.py, corridor.py):
     after leaving the image --prediction over the horizon--> corridor
     conflict --hysteresis--> STOP / DRIVE
 
+Special case at the stairs (stairs_crossing.py): hold in front of the point
+where the walker crosses the lane until the person_at_stairs node reports
+that the person is at the stairs. Without that node the robot
+behaves as before.
+
 Subscribes:
     /person_detector/detections   (vision_msgs/Detection2DArray)
     /camera/camera_info           (sensor_msgs/CameraInfo)  field of view
     odom_topic                    (nav_msgs/Odometry)               [/odom]
     cmd_in_topic                  (geometry_msgs/TwistStamped)  [/cmd_vel_lane]
     /person_detector/debug_image  (sensor_msgs/Image)
+    /person_at_stairs/at_stairs        (std_msgs/Bool)
+    /person_at_stairs/stairs_visible   (std_msgs/Bool)
 
 Publishes:
     cmd_out_topic      (geometry_msgs/TwistStamped)  [/cmd_vel]
@@ -39,10 +46,13 @@ from dl_autonomous_driving.corridor import (centre_line, check_tracks,
 from dl_autonomous_driving.odometry import (OdometryBuffer, Pose2D,
                                             yaw_from_quaternion)
 from dl_autonomous_driving.person_tracker import PersonTracker, TrackerConfig
+from dl_autonomous_driving.stairs_crossing import (OFF, StairsConfig,
+                                                   StairsCrossing)
 from dl_autonomous_driving.stop_logic import PersonStopLogic
 from dl_autonomous_driving.visualization import draw_birdseye, draw_status
 from geometry_msgs.msg import TwistStamped
 from nav_msgs.msg import Odometry
+import numpy as np
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
@@ -87,6 +97,8 @@ class PersonStopNode(Node):
             CameraModel, 'camera', exclude=('tan_half_fov',))
         self._logic = PersonStopLogic(param('release_delay'),
                                       param('detection_timeout'))
+        self._stairs = StairsCrossing(self._declare_config(StairsConfig,
+                                                           'stairs'))
         self._odometry = OdometryBuffer(ODOM_BUFFER_S)
         self._lane_cmd: Optional[TwistStamped] = None
         self._lane_cmd_time = -math.inf
@@ -117,6 +129,12 @@ class PersonStopNode(Node):
                                  self._on_cmd, 10)
         self.create_subscription(Image, '/person_detector/debug_image',
                                  self._on_debug_image, 1)
+        self.create_subscription(
+            Bool, '/person_at_stairs/at_stairs',
+            lambda msg: self._stairs.person_at_stairs(msg.data),
+            10)
+        self.create_subscription(Bool, '/person_at_stairs/stairs_visible',
+                                 self._on_stairs_visible, 10)
         self.create_timer(CONTROL_PERIOD_S, self._on_timer)
 
     def _declare_config(self, config_class, prefix: str, exclude=()):
@@ -174,6 +192,14 @@ class PersonStopNode(Node):
         self._tracker.update(stamp, measurements,
                              lambda position: camera.is_visible(position,
                                                                 pose))
+        self._stairs.observe(
+            [(t.id, t.state[:2]) for t in self._tracker.tracks
+             if t.visible and self._tracker.is_confirmed(t)],
+            pose, self._now())
+
+    def _on_stairs_visible(self, msg: Bool) -> None:
+        if msg.data:
+            self._stairs.stairs_visible(self._now())
 
     def _log_gap(self) -> None:
         """Warn about long pauses in the detector output (wall + sim time)."""
@@ -189,8 +215,13 @@ class PersonStopNode(Node):
 
     def _on_timer(self) -> None:
         now = self._now()
+        hold = self._step_stairs(now)
         stopped, self._reason = self._logic.state(self._find_conflict(now),
                                                   now)
+        if hold is not None and not stopped:
+            # No release delay after this hold: the time window until the
+            # person leaves the stairs again is short.
+            stopped, self._reason = True, hold
         if stopped != self._stopped:
             self.get_logger().info(
                 f'{"STOP" if stopped else "DRIVE"}: {self._reason}')
@@ -198,6 +229,17 @@ class PersonStopNode(Node):
         if self._stopped:
             self._publish_zero()
         self._stop_pub.publish(Bool(data=self._stopped))
+
+    def _step_stairs(self, now: float) -> Optional[str]:
+        """Advance the stairs special case; returns its hold reason."""
+        pose = self._odometry.latest()
+        if pose is None:
+            return None
+        state = self._stairs.state
+        hold = self._stairs.step(pose, now)
+        if self._stairs.state != state:
+            self.get_logger().info(self._stairs.message)
+        return hold
 
     def _find_conflict(self, now: float) -> Optional[str]:
         """Describe the most urgent corridor conflict, None if free."""
@@ -214,7 +256,7 @@ class PersonStopNode(Node):
             angular = self._lane_cmd.twist.angular.z
         self._path = centre_line(linear, angular, self._corridor.length)
         self._views = check_tracks(self._tracker, pose, now, self._path,
-                                   self._corridor)
+                                   self._corridor, self._stairs.turn_around)
         conflicts = [v for v in self._views if v.conflict_time is not None]
         if not conflicts:
             return None
@@ -236,11 +278,18 @@ class PersonStopNode(Node):
         if self._status_pub.get_subscription_count() == 0:
             return
         image = self._bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
-        image = draw_status(image, self._stopped, self._reason)
+        reason = self._reason
+        if self._stairs.state != OFF:
+            reason += f' | stairs: {self._stairs.state}'
+        image = draw_status(image, self._stopped, reason)
         tan_half_fov = (self._camera or self._camera_defaults).tan_half_fov
+        pose = self._odometry.latest()
+        crossing = None
+        if self._stairs.crossing is not None and pose is not None:
+            crossing = np.array(pose.to_local(*self._stairs.crossing))
         image = draw_birdseye(image, self._path, self._corridor.half_width,
                               self._views, self._corridor.horizon,
-                              tan_half_fov)
+                              tan_half_fov, crossing)
         out = self._bridge.cv2_to_imgmsg(image, encoding='bgr8')
         out.header = msg.header
         self._status_pub.publish(out)

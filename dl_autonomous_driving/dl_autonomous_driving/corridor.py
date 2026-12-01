@@ -74,12 +74,15 @@ def centre_line(linear: float, angular: float, length: float) -> np.ndarray:
 
 
 def check_tracks(tracker: PersonTracker, pose: Pose2D, now: float,
-                 path: np.ndarray, config: CorridorConfig) -> List[TrackView]:
+                 path: np.ndarray, config: CorridorConfig,
+                 turn_around: bool = True) -> List[TrackView]:
     """
     Predict every track over the horizon and find corridor conflicts.
 
     Returns one TrackView per track; ``conflict_time`` is the first time step
     (s from now) at which the person is predicted inside the corridor, or None.
+    ``turn_around=False`` skips the turn-around hypothesis for tracks out of
+    view (used while passing the stairs, where the person is known to pause).
     """
     rotation_to_local = pose.rotation().T
     steps = np.arange(0.0, config.horizon + config.time_step / 2.0,
@@ -94,7 +97,7 @@ def check_tracks(tracker: PersonTracker, pose: Pose2D, now: float,
             sigmas.append(math.sqrt(float(
                 np.linalg.eigvalsh(covariance[:2, :2])[-1])))
         hypotheses = [np.array(means)]
-        if not track.visible:
+        if turn_around and not track.visible:
             # Turned around now: from the current position, velocity negated.
             hypotheses.append(now_state[:2] - np.outer(steps, now_state[2:]))
         times = [_first_conflict(h, sigmas, steps, pose, path, config)
