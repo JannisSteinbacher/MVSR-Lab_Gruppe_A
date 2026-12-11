@@ -420,7 +420,9 @@ the camera shows the person at the stairs. No timing of the walker is used:
    identical results.
 2. **Where to wait**
    ([stairs_crossing.py](dl_autonomous_driving/dl_autonomous_driving/stairs_crossing.py),
-   inside `person_stop`). After the stairs come into view, every crossing
+   inside `person_stop`). After the stairs come into view at most 4 m away
+   (distance from the bottom of the stairs box projected onto the floor, as
+   for persons; stairs farther in the background are ignored), every crossing
    of the robot's axis (= the middle of the lane) by a tracked person
    within 3 m is stored in the odom frame as the crossing point. Once the
    robot front is 0.5 m before it, `person_stop` holds.

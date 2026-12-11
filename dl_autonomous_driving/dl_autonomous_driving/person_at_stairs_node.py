@@ -9,6 +9,7 @@ second time.
 
 Subscribes:
     image_topic        (sensor_msgs/Image)              [/camera/image_raw]
+    camera_info_topic  (sensor_msgs/CameraInfo)    [/camera/camera_info]
     mask_topic         (sensor_msgs/Image, mono8)       [/yellow_lines/mask]
     detections_topic   (vision_msgs/Detection2DArray)
                                             [/person_detector/detections]
@@ -18,15 +19,18 @@ Publishes:
                                        person is at the stairs
     ~/stairs_visible  (std_msgs/Bool)  per camera image: stairs detected in
                                        the last ``confirm`` images in a row
+                                       and at most ``max_distance`` away
     ~/debug_image     (sensor_msgs/Image)  zones and state; only rendered
                                        while somebody subscribes to it
 """
 
 import dataclasses
+import math
 import os
 from typing import Optional
 
 from cv_bridge import CvBridge
+from dl_autonomous_driving.ground_projection import GroundPlaneProjector
 from dl_autonomous_driving.person_at_stairs import (PersonAtStairs,
                                                     StairsWatchConfig)
 from dl_autonomous_driving.person_detector_node import resolve_model_path
@@ -36,7 +40,7 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import CameraInfo, Image
 from std_msgs.msg import Bool
 from ultralytics import YOLO
 from vision_msgs.msg import Detection2DArray
@@ -58,6 +62,10 @@ class PersonAtStairsNode(Node):
         self.declare_parameter('image_size', 640)
         self.declare_parameter('device', '')
         self.declare_parameter('max_age', 1.0)
+        self.declare_parameter('max_distance', 4.0)
+        self.declare_parameter('camera_height', 0.21)
+        self.declare_parameter('camera_pitch', 0.0)
+        self.declare_parameter('camera_info_topic', '/camera/camera_info')
         self.declare_parameter('image_topic', '/camera/image_raw')
         self.declare_parameter('mask_topic', '/yellow_lines/mask')
         self.declare_parameter('detections_topic',
@@ -82,6 +90,11 @@ class PersonAtStairsNode(Node):
         self._image_size = param('image_size')
         self._device = param('device') or None
         self._max_age = param('max_age')
+        self._max_distance = param('max_distance')
+        self._camera_height = param('camera_height')
+        self._camera_pitch = param('camera_pitch')
+        self._projector: Optional[GroundPlaneProjector] = None
+        self._stairs_distance = math.inf
         self._detect_stairs(np.zeros((480, 640, 3), np.uint8))   # warm-up
         self.get_logger().info('Stairs model loaded.')
 
@@ -98,6 +111,8 @@ class PersonAtStairsNode(Node):
                                  latest_only)
         self.create_subscription(Image, param('mask_topic'), self._on_mask,
                                  latest_only)
+        self.create_subscription(CameraInfo, param('camera_info_topic'),
+                                 self._on_camera_info, latest_only)
         self.create_subscription(Detection2DArray, param('detections_topic'),
                                  self._on_detections, 10)
         self._at_stairs_pub = self.create_publisher(Bool, '~/at_stairs', 10)
@@ -115,6 +130,33 @@ class PersonAtStairsNode(Node):
         best = int(result.boxes.conf.argmax())
         return tuple(float(v) for v in result.boxes.xyxy[best].tolist())
 
+    def _on_camera_info(self, msg: CameraInfo) -> None:
+        # The intrinsics are constant, so the first message is sufficient.
+        if self._projector is not None:
+            return
+        self._projector = GroundPlaneProjector(
+            fx=msg.k[0], fy=msg.k[4], cx=msg.k[2], cy=msg.k[5],
+            camera_height=self._camera_height, image_height=msg.height,
+            camera_pitch=self._camera_pitch)
+
+    def _distance(self, box) -> float:
+        """
+        Floor distance (m) from the camera to the bottom centre of the box.
+
+        The bottom edge of the stairs box is where the stairs stand on the
+        floor. Box cut off at the image bottom: the stairs are at most at the
+        closest visible floor distance. inf if unknown or above the horizon.
+        """
+        if box is None or self._projector is None:
+            return math.inf
+        u, v = (box[0] + box[2]) / 2.0, box[3]
+        if self._projector.is_cut_off_at_bottom(v):
+            return self._projector.min_visible_distance
+        point = self._projector.project(u, v)
+        if point is None:
+            return math.inf
+        return math.hypot(point.x_right, point.z_forward)
+
     def _on_image(self, msg: Image) -> None:
         self._image = self._bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
         self._stairs_box = self._detect_stairs(self._image)
@@ -123,7 +165,10 @@ class PersonAtStairsNode(Node):
                                            self._image.shape[1])
         if event:
             self.get_logger().info(event)
-        self._visible_pub.publish(Bool(data=self._logic.stairs_visible))
+        self._stairs_distance = self._distance(self._stairs_box)
+        near = self._stairs_distance <= self._max_distance
+        self._visible_pub.publish(
+            Bool(data=self._logic.stairs_visible and near))
 
     def _on_mask(self, msg: Image) -> None:
         self._mask = self._bridge.imgmsg_to_cv2(msg, desired_encoding='mono8')
@@ -159,7 +204,8 @@ class PersonAtStairsNode(Node):
                 and self._image is not None):
             debug = draw_stairs_watch(self._image, self._mask, stairs_box,
                                       persons, self._logic.at_stairs,
-                                      self._logic.stairs_side)
+                                      self._logic.stairs_side,
+                                      self._stairs_distance)
             out = self._bridge.cv2_to_imgmsg(debug, encoding='bgr8')
             out.header = msg.header
             self._debug_pub.publish(out)

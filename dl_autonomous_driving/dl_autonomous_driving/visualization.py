@@ -157,7 +157,8 @@ LINE_COLOR = (0, 220, 255)
 def draw_stairs_watch(image: np.ndarray, line_mask: Optional[np.ndarray],
                       stairs_box: Optional[Sequence[float]],
                       persons: Sequence[PersonInImage], at_stairs: bool,
-                      stairs_side: Optional[str]) -> np.ndarray:
+                      stairs_side: Optional[str],
+                      stairs_distance: float = float('inf')) -> np.ndarray:
     """
     Return a copy with lines, stairs box, person zones and the state.
 
@@ -173,7 +174,10 @@ def draw_stairs_watch(image: np.ndarray, line_mask: Optional[np.ndarray],
     if stairs_box is not None:
         x0, y0, x1, y1 = (int(v) for v in stairs_box)
         cv2.rectangle(canvas, (x0, y0), (x1, y1), STAIRS_BOX_COLOR, 2)
-        cv2.putText(canvas, 'stairs', (x0, max(15, y0 - 5)), FONT, 0.5,
+        label = 'stairs'
+        if stairs_distance != float('inf'):
+            label += f' {stairs_distance:.1f} m'
+        cv2.putText(canvas, label, (x0, max(15, y0 - 5)), FONT, 0.5,
                     STAIRS_BOX_COLOR, 2, cv2.LINE_AA)
     robot = (w // 2, h - 1)
     for person in persons:
