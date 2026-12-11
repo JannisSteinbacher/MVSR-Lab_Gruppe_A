@@ -13,9 +13,13 @@ The lane follower's /cmd_vel is remapped to /cmd_vel_lane; person_stop
 forwards it to /cmd_vel only while no tracked person is predicted to enter
 the driving corridor (parameters: config/person_stop.yaml). At the stairs,
 person_stop also holds in front of the walker's line until person_at_stairs
-reports the walker at the stairs (stairs:=false switches this off). One
-rqt_image_view shows the camera with boxes, a STOP/DRIVE label and a
-bird's-eye view of corridor and tracks.
+reports the walker at the stairs (stairs:=false switches this off).
+
+Three rqt_image_view windows:
+    show_status        camera with boxes, STOP/DRIVE label and a bird's-eye
+                       view of corridor and tracks
+    show_stairs_debug  person_at_stairs: zones, stairs box, state
+    show_lane_debug    lane follower: skeleton, path, junction exits
 
 Every argument of both included files can be set here (e.g. v_max:=0.15,
 seed:=42); launch arguments are passed through to includes.
@@ -29,7 +33,7 @@ from launch.actions import (DeclareLaunchArgument, GroupAction,
                             IncludeLaunchDescription)
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration
+from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node, SetRemap
 
 LANE_CMD_TOPIC = '/cmd_vel_lane'
@@ -87,6 +91,28 @@ def generate_launch_description():
         condition=IfCondition(LaunchConfiguration('show_status')),
     )
 
+    # Debug view of person_at_stairs (zones, stairs box, state); only useful
+    # while that node runs. The image is rendered only while subscribed.
+    stairs_viewer = Node(
+        package='rqt_image_view',
+        executable='rqt_image_view',
+        name='person_at_stairs_viewer',
+        arguments=['/person_at_stairs/debug_image'],
+        condition=IfCondition(PythonExpression([
+            "'", LaunchConfiguration('stairs'), "'.lower() == 'true' and '",
+            LaunchConfiguration('show_stairs_debug'), "'.lower() == 'true'"])),
+    )
+
+    # Bird's-eye view of the lane follower: skeleton, detected and stored
+    # path, junction exits, dead end.
+    lane_viewer = Node(
+        package='rqt_image_view',
+        executable='rqt_image_view',
+        name='lane_birdseye_viewer',
+        arguments=['/lane/birdseye'],
+        condition=IfCondition(LaunchConfiguration('show_lane_debug')),
+    )
+
     return LaunchDescription([
         DeclareLaunchArgument(
             'stop_params_file',
@@ -96,6 +122,12 @@ def generate_launch_description():
             description='Parameters of person_stop (corridor, tracker)'),
         DeclareLaunchArgument('show_status', default_value='true',
                               description='Show camera with STOP/DRIVE label'),
+        DeclareLaunchArgument(
+            'show_stairs_debug', default_value='true',
+            description='Show the person_at_stairs debug image'),
+        DeclareLaunchArgument(
+            'show_lane_debug', default_value='true',
+            description="Show the lane follower's bird's-eye view"),
         DeclareLaunchArgument(
             'stairs', default_value='true',
             description='Wait at the stairs until the walker is there'),
@@ -110,4 +142,6 @@ def generate_launch_description():
         person_stop,
         person_at_stairs,
         status_viewer,
+        stairs_viewer,
+        lane_viewer,
     ])

@@ -20,7 +20,21 @@ person_at_stairs:
     # robot moves at most 0.22 m in this time, so the lines hardly move.
     max_age: 1.0
 
+    # Stairs only count as "ahead" (stairs_visible, which starts the special
+    # case in person_stop) when they are at most this far away (m). The
+    # distance comes from projecting the bottom centre of the stairs box onto
+    # the floor. In the recorded stairs bags it fell steadily from ~10 m to
+    # ~1 m during an approach and was 1-2.5 m next to the stairs; stairs far
+    # in the background no longer start the special case.
+    max_distance: 4.0
+
+    # Camera mounting for the floor projection, same values as in
+    # person_detector.yaml (see the justification there).
+    camera_height: 0.21
+    camera_pitch: -0.0124
+
     image_topic: /camera/image_raw
+    camera_info_topic: /camera/camera_info
     mask_topic: /yellow_lines/mask
     detections_topic: /person_detector/detections
 
