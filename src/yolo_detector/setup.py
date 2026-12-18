@@ -10,7 +10,7 @@ setup(
         ('share/ament_index/resource_index/packages', ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
         ('share/' + package_name + '/launch', ['launch/yolo.launch.py']),
-        ('share/' + package_name + '/models', ['models/yolo11n.pt']),
+        ('share/' + package_name + '/models', ['models/yolo26s-pose.pt', 'models/yolo11n.pt']),
         # Plain script with '#!/usr/bin/env python3' so the active conda env is used.
         ('lib/' + package_name, ['scripts/detect', 'scripts/distance']),
     ],

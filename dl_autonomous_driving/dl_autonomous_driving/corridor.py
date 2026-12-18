@@ -21,6 +21,11 @@ and walkers in the warehouse turn around at the end of their path. Without
 this, a robot that stopped for a crossing person drives on as soon as the
 person has left the image, and creeps a bit closer to the crossing line with
 every pass until the returning person walks into it.
+
+Visible tracks whose velocity is not yet known (new tracks, see
+person_tracker.py) get another hypothesis: the person walks straight towards
+the path at walking speed. A person stepping out from behind a corner close
+to the path stops the robot at once, not only once the velocity is known.
 """
 
 from dataclasses import dataclass
@@ -28,7 +33,8 @@ import math
 from typing import List, Optional
 
 from dl_autonomous_driving.odometry import Pose2D
-from dl_autonomous_driving.person_tracker import PersonTracker
+from dl_autonomous_driving.person_tracker import (approach_positions,
+                                                  PersonTracker)
 import numpy as np
 
 # Below this linear speed the curvature w / v is meaningless (turning on the
@@ -100,6 +106,12 @@ def check_tracks(tracker: PersonTracker, pose: Pose2D, now: float,
         if turn_around and not track.visible:
             # Turned around now: from the current position, velocity negated.
             hypotheses.append(now_state[:2] - np.outer(steps, now_state[2:]))
+        if tracker.velocity_unknown(track):
+            # New track: may be walking straight towards the path.
+            world_path = np.array([pose.to_world(x, y) for x, y in path])
+            hypotheses.append(approach_positions(
+                now_state[:2], world_path, steps,
+                tracker.config.approach_speed))
         times = [_first_conflict(h, sigmas, steps, pose, path, config)
                  for h in hypotheses]
         times = [t for t in times if t is not None]

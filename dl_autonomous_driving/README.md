@@ -37,21 +37,25 @@ Diese README beschreibt die komplette Logik. Installation und Gesamtüberblick s
         │                      │ (Bodenposition je Person)     │      │ stairs_visible
         ▼                      ├───────────────────────────────┘      │
  yellow_line_unet/spur_folgen  │      (Masken + Personenboxen)        │
-        │ /cmd_vel_lane        ▼                                      │
+        │ /cmd_vel_lane,       ▼                                      │
+        │ /lane/path                                                  │
         └──────────────► person_stop ◄────────────────────────────────┘
                          1. Bodenposition → Odometrie-Koordinaten (Pose zum Bildzeitpunkt)
           /odom ───────► 2. Kalman-Tracking je Person (auch außerhalb des Bildes)
-                         3. Vorhersage 1,5 s → Konflikt mit dem Fahrkorridor?
-                         4. STOP / DRIVE mit Hysterese, Sonderfall Treppe
-                               │ /cmd_vel (durchgereicht oder 0)
+                         3. Vorhersage → Konflikt im kurzen Not-Stopp-Korridor?
+                         4. STOP mit Hysterese, Sonderfall Treppe
+                         5. Geschwindigkeit planen (ST-Diagramm, gelernte Querungen)
+                               │ /cmd_vel
                                ▼
                          TurtleBot3 in Gazebo
 ```
 
 **Grundprinzip:** `person_stop` sitzt zwischen Spurfolge und Roboter. Die Spurfolge
-entscheidet, **wohin** gefahren wird, `person_stop` entscheidet, **ob** gefahren wird. Ist
-der Weg frei, wird der Befehl der Spurfolge unverändert durchgereicht. Sonst wird
-Geschwindigkeit 0 gesendet.
+entscheidet, **wohin** gefahren wird, `person_stop` entscheidet, **wie schnell**: durch
+Geschwindigkeitsplanung entlang des Wegs der Spurfolge (`/lane/path`) in Ort und Zeit, dazu
+gelernte Querungspunkte (4.9, 4.10). Ein kurzer Korridor direkt vor dem Roboter hält ihn
+sofort an, falls der Planer etwas übersieht (4.6, 4.7). Den früheren Modus `stop` (nur
+STOP/DRIVE mit langem Korridor) gibt es nicht mehr.
 
 Für Fahrentscheidungen werden nur die Kamera und die Radodometrie (`/odom`) benutzt, nicht
 die Pose aus der Simulation.
@@ -67,8 +71,10 @@ die Pose aus der Simulation.
 | [odometry.py](dl_autonomous_driving/odometry.py) | `Pose2D`, Puffer für Posen zu vergangenen Zeitpunkten |
 | [camera_model.py](dl_autonomous_driving/camera_model.py) | Detektion → Bodenposition + Unsicherheit, Sichtfeld |
 | [person_tracker.py](dl_autonomous_driving/person_tracker.py) | Kalman-Tracking der Personen |
-| [corridor.py](dl_autonomous_driving/corridor.py) | Fahrkorridor, Vorhersage, Konfliktprüfung |
+| [corridor.py](dl_autonomous_driving/corridor.py) | Not-Stopp-Korridor, Vorhersage, Konfliktprüfung |
 | [stop_logic.py](dl_autonomous_driving/stop_logic.py) | STOP/DRIVE mit Hysterese und Ausfallsicherung |
+| [st_planner.py](dl_autonomous_driving/st_planner.py) | Geschwindigkeitsplanung in Ort und Zeit |
+| [map_of_dynamics.py](dl_autonomous_driving/map_of_dynamics.py) | gelernte Laufwege, Querungspunkte und Takt der Personen |
 | [stairs_crossing.py](dl_autonomous_driving/stairs_crossing.py) | Zustandsautomat Treppe (in `person_stop`) |
 | [person_at_stairs.py](dl_autonomous_driving/person_at_stairs.py) | Bildlogik: Ist die Person an der Treppe? |
 | [person_at_stairs_node.py](dl_autonomous_driving/person_at_stairs_node.py) | Node `person_at_stairs`: Treppen-YOLO + Bildlogik |
@@ -169,10 +175,10 @@ Bodenposition + Kovarianz im Odometrie-System (camera_model.py)
 Kalman-Tracker: Position + Geschwindigkeit je Person (person_tracker.py)
    │  Personen außerhalb des Bildes werden weiter vorhergesagt
    ▼
-Vorhersage über 1,5 s, Prüfung gegen den Fahrkorridor (corridor.py)
+Vorhersage über 0,8 s, Prüfung gegen den Not-Stopp-Korridor (corridor.py)
    │
    ▼
-Hysterese + Ausfallsicherung (stop_logic.py) ──► STOP / DRIVE
+Hysterese + Ausfallsicherung (stop_logic.py) ──► STOP, sonst Planer (st_planner.py)
 ```
 
 ### 4.3 Pose zum Bildzeitpunkt (`odometry.py`)
@@ -233,13 +239,15 @@ Pro Detektionsnachricht:
      ist ja noch da.
 5. Für jede nicht zugeordnete Detektion einen neuen Track anlegen.
 
-### 4.6 Fahrkorridor (`corridor.py`)
+### 4.6 Not-Stopp-Korridor (`corridor.py`)
 
-Der Korridor ist die Fläche, über die der Roboter als Nächstes fährt:
+Der Korridor ist die Fläche, über die der Roboter sofort fährt. Er ist das Sicherheitsnetz
+unter dem Planer (4.9):
 
-- **Mittellinie:** ein Kreisbogen ab `base_link`, 1 m lang (`length`), gekrümmt wie der
-  aktuelle Befehl der Spurfolge (`Krümmung = ω / v`). Unter 0,02 m/s (Drehen auf der Stelle)
-  ist er gerade. Der engste Radius ist 0,3 m.
+- **Mittellinie:** die ersten 0,6 m (`length`) des geplanten Wegs `/lane/path`. Ohne
+  aktuellen Weg ein Kreisbogen ab `base_link`, gekrümmt wie der aktuelle Befehl der
+  Spurfolge (`Krümmung = ω / v`); unter 0,02 m/s (Drehen auf der Stelle) gerade, engster
+  Radius 0,3 m.
 - **Breite:** ±0,45 m (`half_width`) = halbe Roboterbreite 0,09 + Personenradius 0,25 +
   0,11 Reserve. Etwas breiter als die halbe Spur (0,39 m): Eine Person direkt neben der
   Spur blockiert nicht, eine auf der Spur schon.
@@ -248,7 +256,7 @@ Der Korridor ist fest und nicht zeitlich mit der Fahrt abgeglichen. Das ist bewu
 vorsichtig: Eine Person, die **irgendwo** im Korridor innerhalb des Horizonts auftaucht,
 blockiert, auch wenn der Roboter vorher oder nachher vorbeikäme.
 
-**Prüfung** (`check_tracks`): Jeder Track wird in Schritten von 0,1 s über 1,5 s
+**Prüfung** (`check_tracks`): Jeder Track wird in Schritten von 0,1 s über 0,8 s
 (`horizon`) vorhergesagt. Ein Schritt ist ein **Konflikt**, wenn die vorhergesagte Position
 näher an der Mittellinie liegt als
 
@@ -267,13 +275,23 @@ Sicht nicht, und die Personen in der Halle drehen am Ende ihres Wegs um. Ohne di
 würde der Roboter weiterfahren, sobald die Person das Bild verlassen hat, und bei jedem
 Durchgang ein Stück näher an ihre Linie kriechen.
 
+**Annäherungs-Hypothese für neue Personen:** Die Geschwindigkeit eines neuen Tracks ist erst
+nach 3–4 Detektionen (~0,5 s) bekannt. Bis dahin sagt der Filter voraus, dass die Person
+stehen bleibt. Kommt sie hinter einer Ecke hervor, ist sie in dieser Zeit schon ~0,7 m weit
+und meist auf der Spur, der Roboter hält dann zu spät oder gar nicht. Deshalb wird für
+sichtbare Tracks mit unbekannter Geschwindigkeit (`velocity_unknown`: weniger als
+`unknown_hits` = 4 Detektionen oder Geschwindigkeits-σ über `unknown_speed_sigma` = 0,7 m/s)
+zusätzlich angenommen, dass die Person mit `approach_speed` = 1,35 m/s **geradewegs auf den
+nächsten Punkt des Wegs zuläuft**. Not-Stopp und Planer reagieren so schon bei der ersten
+Detektion. `approach_speed: 0` schaltet die Hypothese ab.
+
 **Begründung der Zahlen** (aus `person_stop.yaml`):
 
-- Horizont 1,5 s: Von Bild bis Befehl vergehen etwa 0,2 s, Bremsen dauert 0,45 s, zusammen
-  0,65 s. 1,5 s ist mehr als das Doppelte. Die querende Person legt in 1,5 s 2 m zurück.
+- Horizont 0,8 s: Von Bild bis Befehl vergehen etwa 0,2 s, Bremsen dauert 0,45 s, zusammen
+  0,65 s. Weiter vorausschauen muss der Not-Stopp nicht, das macht der Planer (4 s).
 - Schritt 0,1 s: Die Person bewegt sich pro Schritt 0,135 m, deutlich weniger als die
   Korridorbreite, es wird also kein Durchgang übersprungen.
-- Länge 1 m: In 1,5 s fährt der Roboter 0,33 m, dazu 0,05 m Bremsweg plus Reserve.
+- Länge 0,6 m: In 0,8 s fährt der Roboter 0,18 m, dazu 0,05 m Bremsweg plus Reserve.
 
 ### 4.7 Entscheidung (`stop_logic.py`)
 
@@ -282,7 +300,7 @@ Durchgang ein Stück näher an ihre Linie kriechen.
 | seit 3 s keine Detektionsnachricht (auch beim Start) | STOP | `no detector data` |
 | Konflikt im Korridor | STOP | `person in path` / `person crossing in X s` / `… (out of view)` |
 | Konflikt vor weniger als 0,5 s beendet | STOP | `path clearing` |
-| sonst | DRIVE | `path clear` |
+| sonst | Planer entscheidet (4.9) | `path clear` bzw. geplante Geschwindigkeit |
 
 - **Hysterese** (`release_delay = 0,5 s`): verhindert Stop-and-go, wenn eine Vorhersage am
   Korridorrand flackert.
@@ -291,16 +309,120 @@ Durchgang ein Stück näher an ihre Linie kriechen.
   macht (über 1 s). Personen, die sich während so einer Pause bewegen, sind über die
   Vorhersage abgedeckt. Pausen über 0,5 s werden geloggt.
 
-### 4.8 Weiterleiten der Befehle
+### 4.8 Befehle
 
-- Jeder Befehl auf `/cmd_vel_lane` wird sofort auf `/cmd_vel` weitergegeben, solange nicht
-  gestoppt ist.
-- Im Zustand STOP sendet ein 20-Hz-Timer Geschwindigkeit 0.
-- Die Spurfolge sendet auch während des Stopps weiter. Daraus wird der Korridor berechnet,
-  auch für die Entscheidung, wann es weitergeht. Befehle älter als 0,5 s gelten nicht mehr
-  (Korridor dann gerade).
+- `person_stop` sendet jeden Steuertakt (20 Hz) selbst einen Befehl auf `/cmd_vel`: die
+  geplante Geschwindigkeit (4.9), im Zustand STOP 0.
+- Die Befehle der Spurfolge auf `/cmd_vel_lane` liefern Lenkung und Wunschgeschwindigkeit.
+  Die Spurfolge sendet auch während des Stopps weiter. Befehle älter als 0,5 s gelten nicht
+  mehr.
 - `/person_stop/stop` (Bool) meldet den Zustand.
 - Beim Beenden des Nodes wird einmal 0 gesendet.
+
+### 4.9 Geschwindigkeitsplanung (`st_planner.py`)
+
+**Warum:** STOP/DRIVE kann nicht *vor* einer noch weit entfernten Person durchfahren und
+fährt nach einem Stopp sofort mit voller Geschwindigkeit los. Der Planer behält den Weg der
+Spurfolge bei und wählt nur die Geschwindigkeit (Trennung von Weg und Geschwindigkeit).
+
+1. **Weg:** `spur_folgen` veröffentlicht den Weg, dem sie folgt, auf `/lane/path`
+   (`nav_msgs/Path`, `odom`, 3,5 m). `person_stop` schneidet ihn auf 3 m in Schritten von
+   0,05 m zu. Ist er älter als 0,5 s, wird der Bogen des aktuellen Befehls benutzt.
+2. **ST-Diagramm:** Raster aus Wegposition (0–3 m) × Zeit (0–4 s, Schritt 0,1 s). Jeder
+   Track wird wie in 4.6 vorhergesagt (außer Sicht auch mit Umkehr-Hypothese, neue Tracks
+   auch mit Annäherungs-Hypothese). Eine Zelle
+   ist belegt, wenn die Person dem Wegpunkt näher kommt als `half_width` + Unsicherheit
+   (1 σ, höchstens 0,3 m). Jede belegte Zelle wird zeitlich um ±0,5 s verbreitert
+   (Verzögerung Bild → Befehl, Fehler der Vorhersage).
+3. **Kandidaten:** 12 konstante Zielgeschwindigkeiten zwischen 0 und der Geschwindigkeit
+   der Spurfolge sowie „5 cm vor der ersten belegten Zelle anhalten“, alle mit der
+   Beschleunigungsgrenze 0,5 m/s². Geprüft wird die ganze Länge des Roboters. Gewählt wird
+   der gültige Kandidat, der in 4 s am weitesten kommt. So fährt der Roboter vor einer
+   Person durch, wenn die Zeit reicht, fährt langsamer, um hinter ihr anzukommen, oder hält
+   vor ihrem Laufweg.
+4. **Vorlassen merken:** Hat der Roboter entschieden, eine Person vorzulassen, gilt das,
+   bis sie den Weg verlassen hat. Eine leicht geänderte Vorhersage lässt ihn nicht doch
+   noch vor ihr losfahren.
+5. **Befehl:** Die Lenkung der Spurfolge wird mit dem Verhältnis der Geschwindigkeiten
+   skaliert, der Roboter bleibt so auf derselben Kurve. Dreht die Spurfolge auf der Stelle
+   (unter 0,02 m/s), wird der Befehl durchgereicht.
+6. **Sicherheitsnetz:** Der Not-Stopp-Korridor (4.6, 0,6 m, 0,8 s) mit der Stop-Logik aus
+   4.7 hält den Roboter sofort an. Ebenso hat das Halten des Sonderfalls
+   Treppe (5.) Vorrang.
+
+Das ST-Diagramm wird auf `/person_stop/st_graph` angezeigt (6.).
+
+### 4.10 Gelernte Querungen (`map_of_dynamics.py`, „Map of Dynamics“)
+
+**Warum:** Die Kamera sieht nur 60°. Eine Person, die von der Seite kommt, wird oft zu spät
+gesehen. Der Roboter lernt deshalb während der Fahrt, **wo, in welche Richtung, wie schnell
+und in welchem Takt** Personen laufen. Das ist kein neuronales Netz, sondern eine Zählung,
+ähnlich STeF-map/CLiFF-map aus der Forschung.
+
+- **Lernen:** Jeder bestätigte Track, der im aktuellen Bild erkannt wurde, zählt einen
+  Durchgang in der 0,25-m-Zelle, in die er wechselt (ab 0,2 m/s; dieselbe Zelle
+  frühestens nach 1 s wieder). Gespeichert werden die Richtung (8 Klassen zu 45°), die
+  Geschwindigkeit und die Zeit. Alle Zählungen halbieren sich alle 10 min.
+- **Takt:** Je Zelle die letzten zwei Abstände zwischen Durchgängen. Vorhergesagt wird der
+  vorletzte. Der Querläufer wechselt zwischen etwa 8 s und 4 s, ein Mittelwert läge jedes
+  Mal 2 s daneben. Lücken über 30 s sind kein Takt.
+- **Querung erkennen:** Ein Wegpunkt ist eine gelernte Querung, wenn Zellen im Umkreis von
+  0,3 m mindestens 2-mal **quer** zum Weg (über 45°) passiert wurden. Wer längs der Spur
+  läuft, erzeugt keine.
+- **Langsam heran:** höchstens 0,12 m/s, solange die Querung 1,45–0,75 m voraus ist. Die
+  Kamera hat so mehr Zeit, einen Läufer zu sehen.
+- **Phantom-Person:** Lief dort kürzlich jemand (innerhalb von 2,5 Abständen, höchstens
+  40 s) und sieht die Kamera die Laufline nicht auf beiden Seiten weit genug, wird die
+  Querung im ST-Diagramm ab dem erwarteten nächsten Durchgang gesperrt (letzter Durchgang
+  + 0,7 × Abstand). Der Roboter quert dann nur in einer Lücke und mit voller
+  Geschwindigkeit.
+- **Sperre hinter dem Horizont:** Aus dem Stand vor der Linie braucht der Roboter etwa 6 s
+  über die Querung, länger als der Horizont von 4 s. Liegt der erwartete Durchgang hinter
+  dem Horizont, aber bevor der Roboter bei voller Fahrt drüben wäre, wird die Querung
+  trotzdem gesperrt (im letzten Zeitschritt). Sonst würde er hineinfahren und auf der
+  Linie des Läufers bremsen müssen.
+- **Wie lange Personen weg sind (Verweildauer):** Zwei Dinge werden gelernt.
+  - **Rückkehrzeit je Richtung:** Wird eine Zelle in Gegenrichtung erneut passiert, wird
+    die Zeit seit dem vorigen Durchgang für dessen Richtung gespeichert (Hinweg + Pause +
+    Rückweg, die letzten 8). Dafür muss nur die Querung selbst im Bild sein. Das ist
+    wichtig, weil die Spur die Linie des Querläufers fast rechtwinklig kreuzt und die
+    Kamera dabei die Enden der Linie nicht sieht.
+  - **Pausen:** Ein Track, der gehend gesehen wurde, dann steht (unter 0,4 m/s) und
+    später weitergeht (0,5 m entfernt), trägt die Dauer seiner Pause an dieser Stelle ein
+    und ob er danach umgekehrt ist. Gezählt werden nur Pausen von 1 bis 30 s, deren Anfang
+    und Ende gesehen wurden und in denen die Person mindestens die Hälfte der Zeit
+    wirklich stand. Wendungen an Ecken bremsen den Track nur kurz ab und zählen nicht.
+    Pro Stelle werden die letzten 8 Pausen gespeichert, vorhergesagt wird 0,9 × die
+    kürzeste.
+
+  Der Querläufer pausiert an einem Ende seiner Linie 5,4 s, am anderen 1,4 s (jeweils mit
+  Umdrehen).
+- **Rückkehr statt Takt:** Die Rückkehr der Person zur Querung wird in dieser Reihenfolge
+  vorhergesagt:
+  1. **Person gesehen, wie sie an einem Pausenort steht:** gesperrt ab Ende der gelernten
+     Pause plus Rückweg. Das gilt auch, wenn die Kamera die Linie sieht, denn der Tracker
+     kann nicht wissen, wann jemand losgeht. Wurde die Ankunft nicht gesehen, ist unbekannt,
+     seit wann sie steht: Sie kann jederzeit losgehen.
+  2. **Gelernte Rückkehrzeit** für die Richtung des letzten Durchgangs: die kürzeste der
+     letzten 8, aus der Kartenzelle am Weg des Roboters (weiter die Linie entlang kehrt die
+     Person früher zurück). Ohne Abschlag, der Zeitpuffer des Planers (0,5 s) ist die
+     Reserve; der Faktor 0,9 gilt nur für Pausendauern.
+  3. **Pausenort voraus**, an dem Personen umkehren: Hinweg, Pause, Rückweg.
+
+  Nach einem Durchgang zum 5,4-s-Ende hat der Roboter so etwa 7 s zum Queren, nach einem
+  Durchgang zum anderen Ende wartet er. Kommt die Person nicht wie gelernt zurück
+  (später als die längste gesehene Rückkehr + 2 s), wird die Vorhersage verworfen und der
+  Takt gilt wieder. Im Statusbild steht dann z. B. `learned return, back in 5.2 s`. In
+  RViz sind die Pausenorte als hellblaue Scheiben mit ihrer Dauer zu sehen
+  (`turns back` = Personen kehren dort um).
+- **Startgeschwindigkeit:** Neue Tracks starten mit der typischen Geschwindigkeit ihrer
+  Zelle statt mit 0 (ab 2 Durchgängen, mindestens 60 % in eine Richtung).
+- **Jede Fahrt beginnt mit einer leeren Karte** und lernt von vorn. Das ist der
+  allgemeinste Fall: Über die Personen ist vorher nichts bekannt. Gespeichert wird jede
+  Minute und beim Beenden in `~/.ros/dl_autonomous_driving/map_of_dynamics.json`, zum
+  Ansehen. Mit `mod.load_on_start: true` macht die nächste Fahrt damit weiter. Geladene
+  Durchgänge zählen dann nicht als „kürzlich“, und die Karte passt nur bei gleichem
+  Startpunkt (`odom`-System).
 
 ---
 
@@ -399,11 +521,17 @@ Zustandsautomat in `person_stop`:
 - **Rückfallebene:** nach 30 s Warten (`max_wait`) oder 10 s in *pass* (`max_pass_time`)
   gilt wieder das normale Verhalten.
 
-Die normale Korridorprüfung bleibt in allen Zuständen aktiv. Der Sonderfall fügt nur ein
+Der Not-Stopp-Korridor bleibt in allen Zuständen aktiv. Der Sonderfall fügt nur ein
 zusätzliches Halten hinzu, ohne Hysterese, weil das Zeitfenster, bis die Person die Treppe
 wieder verlässt, kurz ist.
 
 Ohne den Node `person_at_stairs` (`stairs:=false`) wird der Sonderfall nie aktiv.
+
+**Zusammenspiel mit dem Planer:** Das Halten in *wait* hat Vorrang vor dem Planer (4.9), es
+wird 0 gesendet. In *pass* entscheiden Planer und gelernte Querungen (4.10) weiter über die
+Geschwindigkeit. Die Umkehr-Hypothese entfällt dann auch im ST-Diagramm. Beide Teile
+behandeln denselben Querläufer: die Treppe über das Bild („Person ist an der Treppe“), die
+gelernte Querung über den Takt.
 
 ---
 
@@ -416,10 +544,21 @@ Ohne den Node `person_at_stairs` (`stairs:=false`) wird der Sonderfall nie aktiv
   zusätzlich `stairs: <zustand>`
 - **unten rechts:** Vogelperspektive (60 px/m)
   - weißes Quadrat: Roboter, cyan Linien: Sichtfeld
-  - blaues Band: Fahrkorridor
+  - blaues Band: Not-Stopp-Korridor
   - Punkte: Personen (gefüllt = erkannt, Ring = außer Sicht) mit vorhergesagtem Weg über
-    1,5 s, **rot** bei Konflikt
+    0,8 s, **rot** bei Konflikt
   - magenta Querlinie: Querungspunkt an der Treppe
+- Im Grund steht die geplante Geschwindigkeit und das gewählte Profil, z. B.
+  `0.12 m/s: stop at 0.85 m | yield to 3` (`yield to` = diese Tracks werden vorgelassen,
+  `learned crossing ahead` = langsam vor einer gelernten Querung).
+
+`/person_stop/st_graph` (5 Hz) zeigt das ST-Diagramm: x = Zeit (0–4 s),
+y = Weg (0–3 m). Rot: von einer vorhergesagten Person belegt; dunkelrot: Zeitpuffer;
+magenta: gelernte Querung (Phantom-Person); grau: geprüfte Profile; grün: gewähltes Profil.
+
+In RViz (Fixed Frame `odom`) zeigen `/person_stop/map_of_dynamics` (Map, je heller, desto
+mehr Durchgänge) und `/person_stop/map_of_dynamics_arrows` (MarkerArray, Hauptrichtung je
+Zelle) die gelernte Karte, `/lane/path` (Path) den geplanten Weg.
 
 `/person_at_stairs/debug_image` (eigenes Fenster, `show_stairs_debug`) zeigt Linien (gelb), Treppenbox mit Entfernung (blau), jede
 Person in der Farbe ihrer Zone mit der entscheidenden Linie zum Fußpunkt (grün = Spur, rot =
@@ -498,14 +637,34 @@ Verzögerung, Kamerageometrie). Hier die Übersicht.
 | | `release_delay` | 0.5 s |
 | | `detection_timeout` | 3.0 s |
 | | `odom_topic` | `/odom` |
-| `corridor` | `length`, `half_width` | 1.0 m, 0.45 m |
-| | `horizon`, `time_step` | 1.5 s, 0.1 s |
+| | `path_topic`, `path_timeout` | `/lane/path`, 0.5 s |
+| `corridor` | `length`, `half_width` | 0.6 m, 0.45 m |
+| | `horizon`, `time_step` | 0.8 s, 0.1 s |
 | | `sigma_factor`, `max_margin` | 1.0, 0.3 m |
+| `st` | `length`, `path_step` | 3.0 m, 0.05 m |
+| | `horizon`, `time_step` | 4.0 s, 0.1 s |
+| | `v_max`, `accel`, `speed_levels` | 0.22 m/s, 0.5 m/s², 12 |
+| | `time_buffer` | 0.5 s |
+| | `half_width`, `sigma_factor`, `max_margin` | 0.45 m, 1.0, 0.3 m |
+| | `robot_front`, `robot_rear`, `stop_gap` | 0.038 m, 0.102 m, 0.05 m |
+| `mod` | `enabled`, `file`, `save_period`, `load_on_start` | true, `~/.ros/dl_autonomous_driving/map_of_dynamics.json`, 60 s, false |
+| | `cell_size`, `half_life` | 0.25 m, 600 s |
+| | `min_speed`, `max_interval` | 0.2 m/s, 30 s |
+| | `hotspot_passes`, `hotspot_radius`, `crossing_angle` | 2, 0.3 m, 45° |
+| | `default_interval`, `interval_factor` | 4.0 s, 0.7 |
+| | `recent_factor`, `max_recent` | 2.5, 40 s |
+| | `slow_distance`, `slow_speed` | 1.0 m, 0.12 m/s |
+| | `prior_passes`, `prior_share`, `prior_sigma` | 2, 0.6, 0.6 m/s |
+| | `pause_speed`, `pause_radius` | 0.4 m/s, 0.5 m |
+| | `pause_min`, `max_pause` | 1.0 s, 30 s |
+| | `pause_factor`, `pause_memory`, `pause_min_count` | 0.9, 8, 0.5 |
+| | `standing_timeout` | 10 s |
 | `tracker` | `process_noise` | 1.0 m²/s³ |
 | | `initial_speed_sigma` | 1.5 m/s |
 | | `gate` | 9.21 (Chi² 99 %, 2 FG) |
 | | `confirm_hits`, `max_misses` | 3, 3 |
 | | `coast_time` | 3.0 s |
+| | `approach_speed`, `unknown_hits`, `unknown_speed_sigma` | 1.35 m/s, 4, 0.7 m/s |
 | `stairs` | `wait_distance` | 0.5 m |
 | | `robot_front` | 0.038 m |
 | | `crossing_range` | 3.0 m |
@@ -545,9 +704,13 @@ Verzögerung, Kamerageometrie). Hier die Übersicht.
 | `/yellow_lines/mask` | `sensor_msgs/Image` (mono8) | detect → person_at_stairs |
 | `/odom` | `nav_msgs/Odometry` | Gazebo → person_stop |
 | `/cmd_vel_lane` | `geometry_msgs/TwistStamped` | spur_folgen → person_stop |
+| `/lane/path` | `nav_msgs/Path` (`odom`) | spur_folgen → person_stop |
 | `/cmd_vel` | `geometry_msgs/TwistStamped` | person_stop → Roboter |
 | `/person_stop/stop` | `std_msgs/Bool` | person_stop (true = steht) |
 | `/person_stop/status_image` | `sensor_msgs/Image` | person_stop → rqt_image_view |
+| `/person_stop/st_graph` | `sensor_msgs/Image` | person_stop |
+| `/person_stop/map_of_dynamics` | `nav_msgs/OccupancyGrid` | person_stop → RViz |
+| `/person_stop/map_of_dynamics_arrows` | `visualization_msgs/MarkerArray` | person_stop → RViz |
 | `/person_at_stairs/at_stairs` | `std_msgs/Bool` | person_at_stairs → person_stop |
 | `/person_at_stairs/stairs_visible` | `std_msgs/Bool` | person_at_stairs → person_stop |
 | `/person_at_stairs/debug_image` | `sensor_msgs/Image` | person_at_stairs |
@@ -580,6 +743,7 @@ cd dl_autonomous_driving && python3 -m pytest test
 | `test_ground_projection.py` | Lochkamera-Geometrie, seitlicher Versatz, Horizont, Neigung hin und zurück, ungültige Parameter |
 | `test_person_stop.py` | Pose-Umrechnung, Odometrie-Interpolation, Tracker (Geschwindigkeit, zwei Personen, Fehldetektion, Löschen, Weiter-Vorhersagen), Kameramodell, Korridor (Kurve, Konflikt, weggehende/stehende Person, Person außer Sicht, Umkehr), Stop-Logik (Start, frei, Hysterese, Ausfallsicherung) |
 | `test_stairs.py` | Treppenseite, Zonen, Zustand an/aus, Seitenwechsel, Querungspunkt, Warten/Passieren, Person schon an der Treppe, erneutes Warten, Aufgeben nach `max_wait`, Umkehr-Hypothese abschaltbar |
+| `test_st_planner.py` | Weg zuschneiden, Personen hinter dem Roboter, Zeitpuffer; Planer: frei beschleunigen, vor stehender Person halten, späte ferne Querung, nahe Querung abwarten, vorher durchfahren, Vorlassen merken und aufheben, Gegenverkehr bremsen; Karte: Querung und Takt lernen, Längsverkehr ist keine Querung, Vergessen, erwarteter Durchgang, Startgeschwindigkeit, Speichern/Laden, wechselnder Takt, Prüfpunkte der Laufline; Planer: Fahrzeit mit Beschleunigung, Querung mit Sperre hinter dem Horizont wird nicht befahren; Pausen und Rückkehr: Ort und Dauer lernen, Pausen ohne gesehene Ankunft und bloßes Abbremsen zählen nicht, Rückkehrzeit je Richtung nur aus Durchgängen, Rückkehrzeit aus der Zelle am Weg, Pausenort voraus, gesehene stehende Person, verspätete Rückkehr fällt auf den Takt zurück, Speichern/Laden |
 | `test_flake8.py`, `test_pep257.py` | Codestil |
 
 ## 12. Grenzen
@@ -591,8 +755,10 @@ cd dl_autonomous_driving && python3 -m pytest test
   teilweise sichtbar sind.
 - **Konstante Geschwindigkeit** im Tracker. Umkehrungen außer Sicht werden nur über die
   zusätzliche Hypothese abgedeckt.
-- **Nach einem Stopp** weiß die Spurfolge nicht, dass sie angehalten wurde, und will mit
-  der vorherigen Geschwindigkeit weiterfahren. Die Beschleunigungsbegrenzung in
-  `spur_folgen` bezieht sich auf ihren eigenen letzten Befehl, nicht auf die tatsächliche
-  Geschwindigkeit.
+- **Gelernte Karte** liegt im `odom`-System und passt nur bei gleichem Startpunkt. Der Takt
+  kennt nur zwei abwechselnde Pausen.
+- **Pausen-Lernen:** Eine kurze Eckwende (0,5 s) wird manchmal als Pause von 1,0–1,4 s
+  gelernt. Weil die Person dort nicht umkehrt, ergibt das keine Rückkehr-Vorhersage.
+  Personen, die von der Seite außerhalb des 60°-Bildwinkels kommen, sieht die Kamera nicht
+  (Prüflauf Seed 3: 0,34 m beim Überqueren des Wegs des Quadrat-Läufers).
 - **Sonderfall Treppe** ist auf genau eine Treppe mit einer querenden Person zugeschnitten.

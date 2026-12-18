@@ -147,6 +147,76 @@ def draw_birdseye(image: np.ndarray, path: np.ndarray, half_width: float,
     return canvas
 
 
+# ST graph of the speed planner (BGR).
+ST_W, ST_H = 420, 300
+ST_LEFT, ST_RIGHT, ST_TOP, ST_BOTTOM = 45, 10, 28, 30
+ST_BLOCKED = (40, 40, 230)
+ST_BUFFER = (40, 40, 110)
+ST_LEARNED = (200, 60, 200)
+ST_CANDIDATE = (110, 110, 110)
+ST_INVALID = (60, 60, 60)
+ST_CHOSEN = (0, 220, 0)
+
+
+def draw_st_graph(blocked: np.ndarray, widened: np.ndarray,
+                  learned: Optional[np.ndarray], profiles: Sequence,
+                  chosen, time_step: float, path_step: float,
+                  title: str) -> np.ndarray:
+    """
+    Space-time diagram of the speed planner.
+
+    Time runs to the right, distance along the path upwards. Red: cells
+    blocked by predicted persons, dark red: the time buffer around them,
+    magenta: blocked by a learned crossing point. Grey lines: candidate
+    speed profiles (dark = hits a blocked cell), green: chosen profile.
+    """
+    steps, cells = blocked.shape
+    width = ST_W - ST_LEFT - ST_RIGHT
+    height = ST_H - ST_TOP - ST_BOTTOM
+    grid = np.full((cells, steps, 3), INSET_BG, np.uint8)
+    grid[widened.T] = ST_BUFFER
+    grid[blocked.T] = ST_BLOCKED
+    if learned is not None:
+        grid[learned.T] = ST_LEARNED
+    grid = cv2.resize(np.flipud(grid), (width, height),
+                      interpolation=cv2.INTER_NEAREST)
+    canvas = np.full((ST_H, ST_W, 3), (25, 25, 25), np.uint8)
+    canvas[ST_TOP:ST_TOP + height, ST_LEFT:ST_LEFT + width] = grid
+
+    def pixel(k: float, s: float) -> tuple:
+        x = ST_LEFT + k / max(steps - 1, 1) * (width - 1)
+        y = ST_TOP + height - 1 - s / (cells * path_step) * (height - 1)
+        return int(round(x)), int(round(min(max(y, ST_TOP), ST_TOP
+                                            + height - 1)))
+
+    for profile in list(profiles) + [chosen]:
+        if profile is chosen:
+            color, thickness = ST_CHOSEN, 2
+        else:
+            color = ST_CANDIDATE if profile.valid else ST_INVALID
+            thickness = 1
+        points = np.array([pixel(k, s) for k, s in enumerate(profile.s)],
+                          np.int32)
+        cv2.polylines(canvas, [points], False, color, thickness,
+                      cv2.LINE_AA)
+    for k in range(0, steps, int(round(1.0 / time_step))):
+        x, y = pixel(k, 0.0)
+        cv2.putText(canvas, f'{k * time_step:.0f}', (x - 4, y + 16), FONT,
+                    0.4, TEXT_COLOR, 1, cv2.LINE_AA)
+    length = cells * path_step
+    for s in np.arange(0.0, length + 1e-6, 1.0):
+        x, y = pixel(0, s)
+        cv2.putText(canvas, f'{s:.0f}', (x - 18, y + 4), FONT, 0.4,
+                    TEXT_COLOR, 1, cv2.LINE_AA)
+    cv2.putText(canvas, 't [s]', (ST_W - 45, ST_H - 4), FONT, 0.4,
+                TEXT_COLOR, 1, cv2.LINE_AA)
+    cv2.putText(canvas, 's [m]', (2, ST_TOP - 6), FONT, 0.4, TEXT_COLOR, 1,
+                cv2.LINE_AA)
+    cv2.putText(canvas, title[:60], (ST_LEFT, 16), FONT, 0.42, TEXT_COLOR,
+                1, cv2.LINE_AA)
+    return canvas
+
+
 # person_at_stairs debug view (BGR).
 ZONE_COLORS = {LANE: (0, 200, 0), OTHER: (0, 140, 255), STAIRS: (0, 0, 255),
                UNKNOWN: (160, 160, 160)}

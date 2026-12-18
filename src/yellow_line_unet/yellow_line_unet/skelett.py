@@ -19,7 +19,8 @@ Abzweigungen. Ablauf (find_way):
      nahe kommen (< clear_min) oder auf eine Linie zeigen (gelb im Streifen vor dem
      Ausgang). Ungültige Ausgänge fallen weg, der Weg wird an so einer Stelle abgeschnitten.
 
-Koordinaten: Draufsicht-Pixel (row, col) wie in spur_folgen.Draufsicht (Zeile 0 = am weitesten vorne).
+Koordinaten: Draufsicht-Pixel (row, col) wie in spur_folgen.Draufsicht
+(Zeile 0 = am weitesten vorne).
 """
 import cv2
 import numpy as np
@@ -41,7 +42,8 @@ def _thin_lut():
 
 
 _THIN_LUT = _thin_lut()
-_THIN_W = np.array([[128, 1, 2], [64, 0, 4], [32, 16, 8]], np.float32)   # p9 p2 p3 / p8 . p4 / p7 p6 p5
+# Gewichte der Nachbarn: p9 p2 p3 / p8 . p4 / p7 p6 p5
+_THIN_W = np.array([[128, 1, 2], [64, 0, 4], [32, 16, 8]], np.float32)
 
 
 def thin(img):
@@ -152,10 +154,15 @@ def _length(pts):
     return float(np.hypot(*np.diff(pts, axis=0).T).sum()) if len(pts) > 1 else 0.0
 
 
-def _dir(pts, n_px):
-    """Richtung vom ersten Punkt zum Punkt n_px weiter (bzw. zum letzten)."""
+def _ahead(pts, dist):
+    """Vektor vom ersten Punkt zum Punkt dist weiter auf dem Weg (bzw. zum letzten)."""
     d = np.cumsum(np.r_[0, np.hypot(*np.diff(pts, axis=0).T)])
-    q = pts[min(int(np.searchsorted(d, n_px)), len(pts) - 1)] - pts[0]
+    return pts[min(int(np.searchsorted(d, dist)), len(pts) - 1)] - pts[0]
+
+
+def _dir(pts, n_px):
+    """Einheitsvektor vom ersten Punkt zum Punkt n_px weiter (bzw. zum letzten)."""
+    q = _ahead(pts, n_px)
     return q / (np.linalg.norm(q) + 1e-9)
 
 
@@ -164,9 +171,9 @@ def has_lane(pts, dt, r_min, need, rmin_frac=0.9, max_slope=0.3):
     Kreisradius >= rmin_frac * r_min ist und sich kaum ändert (<= max_slope px je px Weg).
     Ein Stummel in eine Ecke hat das nicht: dort schrumpft der Radius stetig (~0.7 px/px)."""
     d = dt[pts[:, 0], pts[:, 1]].astype(float)
-    if len(d) < 5 or len(d) < need:
-        return False
     k = 5                                                   # über 5 px glätten
+    if len(d) < max(k, need):
+        return False
     dd = np.convolve(d, np.ones(k) / k, mode='same')
     step = np.hypot(*np.diff(pts, axis=0).T)
     slope = np.abs(np.diff(dd)) / np.maximum(step, 1e-6)
@@ -241,7 +248,7 @@ def find_way(lf, bird, min_radius=0.39, close=0.5, lane_len=0.25, exit_len=0.4,
     # Stummel entfernen: Kanten mit freiem Ende, die weder ein echtes Spurstück haben
     # (has_lane) noch aus dem Sichtbereich hinausführen (Ende am Sichtrand).
     for _ in range(3):
-        nodes, edges = graph(skel)
+        _, edges = graph(skel)
         cut = False
         for e in edges:
             if (e['a'] is None) == (e['b'] is None):
@@ -261,18 +268,17 @@ def find_way(lf, bird, min_radius=0.39, close=0.5, lane_len=0.25, exit_len=0.4,
 
     # Start: Skelettpunkt, der dem Roboter (unten Mitte) am nächsten liegt.
     robot = np.array([lf.bh, lf.bw / 2])
-    best = min(((i, j) for i, e in enumerate(edges) for j in range(len(e['pts']))),
+    i, j = min(((i, j) for i, e in enumerate(edges) for j in range(len(e['pts']))),
                key=lambda ij: np.hypot(*(edges[ij[0]]['pts'][ij[1]] - robot)))
-    e = edges[best[0]]
-    j = best[1]
+    e = edges[i]
     # Richtung: zu dem Ende, das weiter vorne liegt
     if e['pts'][0][0] < e['pts'][-1][0]:
         path, node = list(e['pts'][:j + 1][::-1]), e['a']
     else:
         path, node = list(e['pts'][j:]), e['b']
-    used = {best[0]}
+    used = {i}
     while node is not None:
-        arrive = np.array(path[-1]) - np.array(path[max(0, len(path) - int(0.5 * s))])
+        arrive = path[-1] - path[max(0, len(path) - int(0.5 * s))]
         arrive = arrive / (np.linalg.norm(arrive) + 1e-9)
         exits = []
         for i, f in enumerate(edges):
@@ -315,34 +321,32 @@ def find_way(lf, bird, min_radius=0.39, close=0.5, lane_len=0.25, exit_len=0.4,
 BRANCH_COLORS = [(255, 0, 255), (0, 255, 0), (255, 128, 0), (0, 0, 255)]
 
 
+def polyline(img, pts, color, thickness):
+    """Linienzug durch (N, 2) Punkte (row, col) zeichnen."""
+    cv2.polylines(img, [pts[:, ::-1].astype(np.int32)], False, color, thickness, cv2.LINE_AA)
+
+
 def draw_way(out, way, every=0.5, s=100, chosen=None):
     """Skelett (grau), Weg (orange) mit Kreisen alle `every` m (cyan), Kreuzung mit
     Kreis (rot) und Ausgängen (bunt; gewählter dick), verworfene Ausgänge (dünn rot)."""
     if way['skel'] is not None:
         out[way['skel']] = (120, 120, 120)
-    dt = way['dt']
-
-    def circles(pts):
-        acc = every * s
-        for i, p in enumerate(pts):
+    dt, path = way['dt'], way['path']
+    if len(path) > 1:
+        acc = every * s                                     # erster Kreis am Roboter
+        for i, p in enumerate(path):
             if i:
-                acc += np.hypot(*(p - pts[i - 1]))
+                acc += np.hypot(*(p - path[i - 1]))
             if acc >= every * s:
                 r, c = int(p[0]), int(p[1])
                 if 0 <= r < dt.shape[0] and 0 <= c < dt.shape[1]:
                     cv2.circle(out, (c, r), int(dt[r, c]), (255, 255, 0), 1, cv2.LINE_AA)
                 acc = 0.0
-
-    path = way['path']
-    if len(path) > 1:
-        circles(path)
-        cv2.polylines(out, [path[:, ::-1].astype(np.int32)], False, (0, 140, 255), 2, cv2.LINE_AA)
-    for ex in way.get('rejected', []):                      # verworfene Ausgänge: dünn rot
-        cv2.polylines(out, [ex[:, ::-1].astype(np.int32)], False, (0, 0, 200), 1, cv2.LINE_AA)
+        polyline(out, path, (0, 140, 255), 2)
+    for ex in way.get('rejected', []):
+        polyline(out, ex, (0, 0, 200), 1)
     for k, ex in enumerate(way['exits']):
-        th = 4 if chosen == k else 2
-        cv2.polylines(out, [ex[:, ::-1].astype(np.int32)], False,
-                      BRANCH_COLORS[k % len(BRANCH_COLORS)], th, cv2.LINE_AA)
+        polyline(out, ex, BRANCH_COLORS[k % len(BRANCH_COLORS)], 4 if chosen == k else 2)
     if way['node'] is not None:
         r, c = int(way['node'][0]), int(way['node'][1])
         cv2.circle(out, (c, r), int(dt[r, c]), (0, 0, 255), 2, cv2.LINE_AA)
