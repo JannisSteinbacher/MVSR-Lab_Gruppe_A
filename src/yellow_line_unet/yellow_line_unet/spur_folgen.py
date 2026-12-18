@@ -1,7 +1,10 @@
 """Spurfolge zwischen den gelben Linien mit zufälliger Wahl an Kreuzungen.
 
 Subscribes /yellow_lines/mask (mono8), /yellow_lines/overlay (bgr8), /odom,
-publishes /cmd_vel (geometry_msgs/TwistStamped) and /lane/birdseye (bgr8 debug view).
+publishes /cmd_vel (geometry_msgs/TwistStamped), /lane/birdseye (bgr8 debug view) and
+/lane/path (nav_msgs/Path, Frame odom): der gespeicherte Weg ab dem Roboter, höchstens
+`path_publish_length` m (an Kreuzungen nach der Wahl inkl. gewähltem Ausgang). Leer, solange
+kein Weg gespeichert ist. person_stop (Modus st) plant darauf die Geschwindigkeit.
   ros2 run yellow_line_unet spur_folgen
   ros2 run yellow_line_unet spur_folgen --ros-args -p drive:=false     # nur anschauen
   ros2 run yellow_line_unet spur_folgen --ros-args -p seed:=42         # Wahl reproduzierbar
@@ -13,6 +16,9 @@ Ablauf pro Kamerabild:
   2. FOLGEN: Der Weg wird in Odometrie-Koordinaten gespeichert und per Pure Pursuit
      abgefahren. Ein neuer Weg ersetzt den gespeicherten nur, wenn er mindestens so weit
      reicht. So bleibt z.B. eine Kurve gespeichert, die seitlich aus dem Bild läuft.
+     Plausibilität: Weicht der neue Weg auf den ersten `dev_check_len` m, soweit der
+     gespeicherte Weg dort noch verläuft, mehr als `max_dev` m von ihm ab, wird er verworfen
+     (z.B. ein Mensch verdeckt eine Linie, der Weg führt durch die Lücke aus der Spur).
      Ist der gespeicherte Weg zu Ende (Sackgasse, nichts mehr zu sehen), hält der Roboter.
   3. Wird dieselbe Kreuzung (>= 2 Ausgänge) in `confirm` der letzten `confirm_window`
      Bilder gesehen, werden Mittelpunkt und Ausgänge gespeichert -> KREUZUNG. Ab jetzt
@@ -21,7 +27,9 @@ Ablauf pro Kamerabild:
      ein Ausgang gewählt (gleich verteilt, bei 2 also 50/50) und im Bogen durch den
      Mittelpunkt in ihn hineingefahren; nur bei sehr spitzen Ausgängen (> `turn_in_place`
      Grad) hält der Roboter am Mittelpunkt und dreht auf der Stelle. Nach `exit_drive` m
-     hinter dem Mittelpunkt: FOLGEN, ab dann zählen neue Wege wieder.
+     hinter dem Mittelpunkt: FOLGEN, ab dann zählen neue Wege wieder. Dieselbe Kreuzung
+     wird danach erst wieder gespeichert, wenn der Roboter seitdem `revisit_dist` m gefahren
+     ist (z.B. nach einer Sackgasse zurück), dann wird dort neu gewählt.
   4. WAND (Sackgasse, find_wall): Enden die Linie links und rechts auf gleicher Höhe
      (< `wall_tol`) und ist dahinter keine Linie zu sehen, wird eine Wand vermutet. Taucht
      beim Näherkommen hinter diesen Enden auf `wall_look` m keine neue Linie auf (ganzer
@@ -35,14 +43,15 @@ geglätteten Weg, Krümmung tiefpassgefiltert, Beschleunigung begrenzt.
 """
 import math
 import threading
+import traceback
 
 import cv2
 import numpy as np
 
 try:
-    from .skelett import draw_way, find_way
+    from .skelett import _ahead, _length as path_length, draw_way, find_way, polyline
 except ImportError:                                        # als Einzeldatei gestartet
-    from skelett import draw_way, find_way
+    from skelett import _ahead, _length as path_length, draw_way, find_way, polyline
 
 FOLLOW, JUNCTION, WALL = 'FOLGEN', 'KREUZUNG', 'WAND'
 
@@ -111,15 +120,20 @@ def odom_to_base(pts, pose):
     return np.stack([c * dx + s * dy, -s * dx + c * dy], 1)
 
 
-def path_length(pts):
-    return float(np.hypot(*np.diff(pts, axis=0).T).sum()) if len(pts) > 1 else 0.0
-
-
 def heading_along(pts, dist=0.5):
     """Richtung (rad) vom ersten Punkt zum Punkt `dist` m weiter auf dem Weg."""
-    d = np.cumsum(np.r_[0, np.hypot(*np.diff(pts, axis=0).T)])
-    q = pts[min(int(np.searchsorted(d, dist)), len(pts) - 1)] - pts[0]
+    q = _ahead(pts, dist)
     return math.atan2(q[1], q[0])
+
+
+def dist_to_polyline(pts, line):
+    """Abstand jedes Punkts (N, 2) zum Linienzug line (M, 2), M >= 2."""
+    a, b = line[:-1], line[1:]
+    ab = b - a
+    t = np.einsum('nmk,mk->nm', pts[:, None] - a[None], ab) / \
+        np.maximum(np.einsum('mk,mk->m', ab, ab), 1e-12)
+    q = a[None] + np.clip(t, 0.0, 1.0)[..., None] * ab[None]
+    return np.hypot(*(pts[:, None] - q).transpose(2, 0, 1)).min(1)
 
 
 def smooth_path(pts, win):
@@ -194,8 +208,8 @@ def line_beyond(v, lines, x, width=1.3, look=2.0):
 def main():
     import rclpy
     from cv_bridge import CvBridge
-    from geometry_msgs.msg import TwistStamped
-    from nav_msgs.msg import Odometry
+    from geometry_msgs.msg import PoseStamped, TwistStamped
+    from nav_msgs.msg import Odometry, Path
     from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
     from rclpy.executors import MultiThreadedExecutor
     from rclpy.node import Node
@@ -224,12 +238,15 @@ def main():
             self.acc = p('acc', 0.5)                      # max. Beschleunigung/Bremsung (m/s²)
             self.smooth_m = p('smooth_path', 0.15)        # Weg über so viele m glätten
             self.lost_timeout = p('lost_timeout', 0.7)    # s ohne Maske -> anhalten
+            self.max_dev = p('max_dev', 0.25)             # neuer Weg weicht mehr ab (m): verwerfen
+            self.dev_check_len = p('dev_check_len', 1.2)  # ... geprüft auf so vielen m
             # Kreuzung
             self.confirm = p('confirm', 4)                # Kreuzung in so vielen ...
             self.window = p('confirm_window', 6)          # ... der letzten Bilder sehen
             self.exit_drive = p('exit_drive', 0.5)        # m hinter dem Mittelpunkt, dann FOLGEN
             self.choose_dist = p('choose_dist', 0.5)      # so weit vor dem Mittelpunkt wählen
-            self.turn_in_place = p('turn_in_place', 100.0)  # Ausgang spitzer (Grad): anhalten+drehen
+            self.turn_in_place = p('turn_in_place', 100.0)  # Ausgang spitzer (Grad): halten+drehen
+            self.revisit_dist = p('revisit_dist', 1.5)    # erledigte Kreuzung so viele m gesperrt
             seed = p('seed', -1)                          # < 0: zufällig
             self.rng = np.random.default_rng(None if seed < 0 else seed)
             # Wand (Sackgasse)
@@ -239,6 +256,8 @@ def main():
                                   look=p('wall_look', 2.0))    # dahinter so weit keine Linie (m)
             self.wall_time = p('wall_time', 1.0)          # mind. so lange (s) vermuten, dann WAND
             self.wall_stop = p('wall_stop', 0.3)          # so weit vor den Linienenden drehen (m)
+            # Weg für person_stop veröffentlichen (Planungslänge dort: 3 m)
+            self.path_pub_len = p('path_publish_length', 3.5)   # m ab dem Roboter
 
             self.bridge = CvBridge()
             self.view = None              # Draufsicht, beim ersten Bild angelegt
@@ -249,19 +268,19 @@ def main():
             self.state = FOLLOW
             self.path = None              # gespeicherter Weg (N, 2), Odometrie
             self.path_i = 0               # Fortschritt auf self.path
+            self.rejected = None          # zuletzt verworfener Weg (Odometrie), Debug-Bild
             self.hist = []                # Kreuzungen der letzten Bilder (Odometrie) oder None
-            self.visited = []             # erledigte Kreuzungen (Odometrie)
+            self.visited = []             # erledigte Kreuzungen: (Mitte Odometrie, odometer)
             self.junc = None              # gespeicherte Kreuzung, siehe store_junction()
             self.wall = None              # gespeicherte Wand, siehe store_wall()
-            self.wall_cand = None         # vermutete Wand {'pos', 't0', 'last'}
-            self.wall_seen = None         # Wand in diesem Bild (Debug)
-            self.way = None               # letzter erkannter Weg (Debug)
+            self.wall_cand = None         # vermutete Wand, siehe update_wall()
             self.k_filt = 0.0             # geglättete Krümmung
             self.v_cmd = 0.0              # zuletzt gesendete Geschwindigkeit
             self.lock = threading.Lock()  # Bild-Thread und Fahr-Thread
 
             self.pub_cmd = self.create_publisher(TwistStamped, '/cmd_vel', 10)
             self.pub_dbg = self.create_publisher(Image, '/lane/birdseye', 10)
+            self.pub_path = self.create_publisher(Path, p('path_topic', '/lane/path'), 10)
             # Zwei Threads: Bilder (langsam) und Fahren (20 Hz) blockieren sich nicht.
             g_img, g_drive = MutuallyExclusiveCallbackGroup(), MutuallyExclusiveCallbackGroup()
             self.create_subscription(Odometry, p('odom_topic', '/odom'), self.on_odom, 10,
@@ -295,9 +314,13 @@ def main():
             cmd = TwistStamped()
             cmd.header.stamp = self.get_clock().now().to_msg()
             cmd.header.frame_id = 'base_link'
-            cmd.twist.linear.x = float(v)
+            cmd.twist.linear.x = self.v_cmd
             cmd.twist.angular.z = float(np.clip(w, -self.w_max, self.w_max))
             self.pub_cmd.publish(cmd)
+
+        def send_turn(self, err):
+            """Auf der Stelle um err (rad) drehen, kurz vor dem Ziel langsamer."""
+            self.send(0.0, math.copysign(min(self.w_turn, max(0.15, 2 * abs(err))), err))
 
         def set_state(self, s):
             if s != self.state:
@@ -310,7 +333,6 @@ def main():
             try:
                 self.process_mask(msg)
             except Exception:                                   # nie mit altem Befehl weiterfahren
-                import traceback
                 self.send(0.0, 0.0)
                 self.get_logger().error('Fehler bei der Bildverarbeitung, halte an:\n' +
                                         traceback.format_exc())
@@ -328,7 +350,6 @@ def main():
             way['exits'] = [smooth_path(e, n) for e in way['exits']]
             with self.lock:
                 self.last_mask = self.now()
-                self.way, self.wall_seen = way, wall
                 if self.pose is None:
                     self.get_logger().warn('keine /odom-Daten', throttle_duration_sec=2)
                 elif self.state == FOLLOW:
@@ -336,7 +357,7 @@ def main():
                         self.update_follow(way)
                 elif self.state == JUNCTION:
                     self.refine_junction(way)       # sonst wird der neue Weg verworfen
-                dbg = self.render_debug()
+                dbg = self.render_debug(way, wall)
             img = self.bridge.cv2_to_imgmsg(dbg, 'bgr8')
             img.header = msg.header
             self.pub_dbg.publish(img)
@@ -348,7 +369,7 @@ def main():
             obs = None                                          # Kreuzung in diesem Bild
             if way['node'] is not None and self.wall_cand is None:   # nicht bei vermuteter Wand
                 node = self.to_odom(way['node'])[0]
-                if not any(np.hypot(*(node - q)) < 0.8 for q in self.visited):   # nicht erledigt
+                if not self.recently_visited(node):
                     obs = (node, [self.to_odom(e) for e in way['exits']])
             self.hist = (self.hist + [obs])[-self.window:]
             if obs is not None:
@@ -360,8 +381,42 @@ def main():
             if len(way['path']) < 2:
                 return
             new = self.to_odom(way['path'])
+            self.rejected = None
             if self.path is None or path_length(new) >= self.rest_length() - 0.2:
+                dev = self.deviation(new)
+                if dev > self.max_dev:
+                    self.rejected = new
+                    self.get_logger().warn(
+                        f'Neuer Weg weicht {dev:.2f} m vom gespeicherten ab (Lücke in einer '
+                        f'Linie?), verworfen', throttle_duration_sec=1.0)
+                    return
                 self.path, self.path_i = new, 0
+
+        def deviation(self, new):
+            """Größte Abweichung (m) des neuen Wegs vom gespeicherten, auf den ersten
+            dev_check_len m und nur so weit, wie der gespeicherte Weg noch reicht (abzüglich
+            0.3 m). Dahinter darf der neue Weg neu sein. Ist der gespeicherte Weg fast zu Ende,
+            wird nichts geprüft: dann übernimmt der Roboter jeden neuen Weg."""
+            if self.path is None:
+                return 0.0
+            old = self.path[self.path_i:]
+            if len(old) < 2:
+                return 0.0
+            # Weg vom Roboter aus messen (der neue beginnt erst am Bildrand)
+            s_new = np.r_[0.0, np.cumsum(np.hypot(*np.diff(new, axis=0).T))]
+            s_new += float(np.hypot(*odom_to_base(new[:1], self.pose)[0]))
+            check = s_new <= min(self.dev_check_len, self.rest_length() - 0.3)
+            if not check.any():
+                return 0.0
+            return float(dist_to_polyline(new[check], old).max())
+
+        def recently_visited(self, node):
+            """Kreuzung (< 0.8 m) erst vor weniger als revisit_dist m Fahrt erledigt? Verhindert,
+            dass sie beim Ausfahren gleich nochmal gespeichert wird. Kommt der Roboter später
+            zurück (z.B. nach einer Sackgasse), zählt sie wieder als Kreuzung."""
+            self.visited = [(q, odo) for q, odo in self.visited
+                            if self.odometer - odo < self.revisit_dist]
+            return any(np.hypot(*(node - q)) < 0.8 for q, _ in self.visited)
 
         def confirmed(self, obs):
             """Kreuzung bestätigt, wenn sie in >= confirm der letzten Bilder an derselben Stelle
@@ -387,7 +442,8 @@ def main():
             if j is None or j['phase'] != 'anfahren' or way['node'] is None:
                 return
             node = self.to_odom(way['node'])[0]
-            if np.hypot(*(node - j['node'])) > 0.6 or odom_to_base(node[None], self.pose)[0, 0] < 0.8:
+            if np.hypot(*(node - j['node'])) > 0.6 or \
+                    odom_to_base(node[None], self.pose)[0, 0] < 0.8:
                 return                                          # andere Kreuzung / schon zu nah
             new = [self.to_odom(e) for e in way['exits']]
             for k, e in enumerate(j['exits']):
@@ -401,8 +457,9 @@ def main():
                          'heading': None, 'start': None}
             self.path, self.path_i = np.vstack([path, node[None]]), 0
             self.hist = []
-            rel = ', '.join(f'{math.degrees(angle_diff_signed(heading_along(e), self.pose[2])):+.0f}°'
-                            for e in exits)
+            rel = ', '.join(
+                f'{math.degrees(angle_diff_signed(heading_along(e), self.pose[2])):+.0f}°'
+                for e in exits)
             self.get_logger().info(
                 f'Kreuzung gespeichert: Mitte ({node[0]:.2f}, {node[1]:.2f}), '
                 f'{len(exits)} Ausgänge ({rel}, links positiv); neue Wege werden bis nach der '
@@ -424,10 +481,10 @@ def main():
                 elif x + a['look'] <= self.view.x_max:
                     c['full'] = True                            # alles dahinter gesehen
                 elif c.get('odo') is None or self.odometer - c['odo'] > 0.05:
-                    c['odo'], c['still'] = self.odometer, t     # fährt noch, näher kommt mehr ins Bild
+                    c['odo'], c['still'] = self.odometer, t  # fährt noch: näher kommt mehr ins Bild
                 elif t - c['still'] >= self.wall_time:
-                    # Steht still (kein Weg mehr, z.B. Querlinie oder Ecke): näher kommt er
-                    # nicht, das Sichtbare hinter den Enden (find_wall: mind. min_look) muss reichen.
+                    # Steht still (kein Weg mehr, z.B. Querlinie oder Ecke): näher kommt er nicht,
+                    # das Sichtbare hinter den Enden (find_wall: mind. min_look) muss reichen.
                     c['full'] = True
             if wall is not None:
                 pos = base_to_odom(np.array([[wall['x'] + self.cam_x, 0.0]]), self.pose)[0]
@@ -465,6 +522,26 @@ def main():
                     self.send(0.0, 0.0)                         # keine Masken mehr
                 else:
                     self.follow_path()
+                self.publish_path()
+
+        def publish_path(self):
+            """Gespeicherten Weg ab dem Roboter (path_i) bis path_pub_len m als nav_msgs/Path
+            im Frame odom senden; leer, wenn keiner gespeichert ist oder keine Masken kommen."""
+            msg = Path()
+            msg.header.stamp = self.get_clock().now().to_msg()
+            msg.header.frame_id = 'odom'
+            lost = self.state == FOLLOW and self.now() - self.last_mask > self.lost_timeout
+            if self.path is not None and len(self.path) >= 2 and not lost:
+                rest = self.path[self.path_i:]
+                steps = np.hypot(*np.diff(rest, axis=0).T)
+                keep = int(np.searchsorted(np.cumsum(steps), self.path_pub_len)) + 2
+                for x, y in rest[:keep]:
+                    ps = PoseStamped()
+                    ps.header = msg.header
+                    ps.pose.position.x, ps.pose.position.y = float(x), float(y)
+                    ps.pose.orientation.w = 1.0
+                    msg.poses.append(ps)
+            self.pub_path.publish(msg)
 
         def rest_length(self):
             if self.path is None:
@@ -506,23 +583,24 @@ def main():
             anfahren -> (Wahl) -> mitte -> drehen -> ausfahren."""
             j = self.junc
             nb = odom_to_base(j['node'][None], self.pose)[0]   # Mittelpunkt relativ zum Roboter
-            at_node = math.hypot(*nb) < 0.06 or nb[0] <= 0.03   # erreicht (oder daneben)
+            dist = math.hypot(*nb)
+            at_node = dist < 0.06 or nb[0] <= 0.03              # erreicht (oder daneben)
             if j['phase'] == 'anfahren':
-                if not (at_node or math.hypot(*nb) <= self.choose_dist):
+                if not (at_node or dist <= self.choose_dist):
                     self.follow_path()
                     return
                 k = int(self.rng.integers(len(j['exits'])))      # gleich verteilt
                 ex = j['exits'][k]
-                rel = math.degrees(angle_diff_signed(heading_along(ex), self.pose[2]))
+                heading = heading_along(ex)
+                rel = math.degrees(angle_diff_signed(heading, self.pose[2]))
                 sharp = abs(rel) > self.turn_in_place
-                j.update(choice=k, heading=heading_along(ex), start=None,
-                         phase='mitte' if sharp else 'ausfahren')
+                j.update(choice=k, heading=heading, phase='mitte' if sharp else 'ausfahren')
                 if not sharp:                                    # Rest bis zur Mitte + Ausgang:
                     self.path = np.vstack([self.path[self.path_i:], ex])   # Bogen
                     self.path_i = 0
                 self.get_logger().info(
                     f'Wähle zufällig Ausgang {k + 1} von {len(j["exits"])} ({rel:+.0f}° zur '
-                    f'Fahrtrichtung, {math.hypot(*nb):.2f} m vor dem Mittelpunkt)' +
+                    f'Fahrtrichtung, {dist:.2f} m vor dem Mittelpunkt)' +
                     (', halte dort und drehe' if sharp else ''))
             if j['phase'] == 'mitte':
                 if not at_node:
@@ -531,11 +609,10 @@ def main():
                 self.path, self.path_i = j['exits'][j['choice']], 0
                 j.update(phase='drehen', start=self.odometer)
             if j['phase'] == 'drehen':
-                err = math.atan2(math.sin(j['heading'] - self.pose[2]),
-                                 math.cos(j['heading'] - self.pose[2]))
+                err = angle_diff_signed(j['heading'], self.pose[2])
                 # Fertig, wenn ausgerichtet (~3°) oder schon losgefahren (Teleop, drive:=false)
                 if abs(err) > 0.05 and self.odometer - j['start'] < 0.1:
-                    self.send(0.0, math.copysign(min(self.w_turn, max(0.15, 2 * abs(err))), err))
+                    self.send_turn(err)
                     return
                 j.update(phase='ausfahren', start=self.odometer)
             # ausfahren: bis exit_drive m hinter dem Mittelpunkt, dann wieder FOLGEN
@@ -544,7 +621,7 @@ def main():
                 j['start'] = self.odometer                      # Mittelpunkt passiert
             if (j['start'] is not None and self.odometer - j['start'] >= self.exit_drive) \
                     or rest <= 0.0:
-                self.visited.append(j['node'])
+                self.visited.append((j['node'], self.odometer))
                 self.junc = None
                 self.set_state(FOLLOW)
 
@@ -560,23 +637,24 @@ def main():
             err = angle_diff_signed(w['yaw'], self.pose[2])
             if abs(err) > 0.05:
                 self.k_filt = 0.0
-                self.send(0.0, math.copysign(min(self.w_turn, max(0.15, 2 * abs(err))), err))
+                self.send_turn(err)
                 return
             self.send(0.0, 0.0)
             self.path, self.path_i, self.hist, self.wall = None, 0, [], None
             self.set_state(FOLLOW)
 
         # --- Debug-Bild ---
-        def render_debug(self):
+        def render_debug(self, way, wl):
+            """way: erkannter Weg (find_way), wl: Wand in diesem Bild (find_wall) oder None."""
             v = self.view
             out = (v.warp(self.overlay) if self.overlay is not None
                    else np.zeros((v.bh, v.bw, 3), np.uint8))
             out[~v.valid] //= 3
-            draw_way(out, self.way, s=v.s)                      # erkannt: Kreise, Weg, Kreuzung
+            draw_way(out, way, s=v.s)                           # erkannt: Kreise, Weg, Kreuzung
             text = self.state
-            wl = self.wall_seen                                 # Wand in diesem Bild: rot
-            if wl is not None:
-                (c0, c1), (el, er), cm = wl['cols'], wl['rows'], (wl['cols'][0] + wl['cols'][1]) // 2
+            if wl is not None:                                  # Wand in diesem Bild: rot
+                (c0, c1), (el, er) = wl['cols'], wl['rows']
+                cm = (c0 + c1) // 2
                 cv2.line(out, (c0, el), (cm, el), (0, 0, 255), 2)
                 cv2.line(out, (cm, er), (c1, er), (0, 0, 255), 2)
                 cv2.rectangle(out, (c0, wl['look']), (c1, min(el, er)), (0, 0, 255), 1)
@@ -585,10 +663,14 @@ def main():
             if self.wall is not None:
                 text += f" {self.wall['phase']}"
             if self.pose is not None:
-                to_px = lambda pts: v.base_to_px(odom_to_base(pts, self.pose), self.cam_x)  # noqa: E731
+                def to_px(pts):
+                    return v.base_to_px(odom_to_base(pts, self.pose), self.cam_x)
+
                 if self.path is not None:                       # gespeicherter Weg: weiß
-                    cv2.polylines(out, [to_px(self.path)[:, ::-1].astype(np.int32)], False,
-                                  (255, 255, 255), 1, cv2.LINE_AA)
+                    polyline(out, to_px(self.path), (255, 255, 255), 1)
+                if self.rejected is not None:                   # verworfener Weg: rot
+                    polyline(out, to_px(self.rejected), (0, 0, 255), 2)
+                    text += ' Weg verworfen'
                 for wpos in [w['pos'] for w in (self.wall_cand, self.wall) if w is not None]:
                     c = to_px(wpos[None])[0]                    # vermutete/gespeicherte Wand
                     cv2.drawMarker(out, (int(c[1]), int(c[0])), (0, 0, 255),
@@ -596,13 +678,13 @@ def main():
                 j = self.junc
                 if j is not None:                               # gespeicherte Ausgänge
                     for k, ex in enumerate(j['exits']):
-                        cv2.polylines(out, [to_px(ex)[:, ::-1].astype(np.int32)], False,
-                                      (255, 0, 255), 4 if k == j['choice'] else 1, cv2.LINE_AA)
+                        polyline(out, to_px(ex), (255, 0, 255), 4 if k == j['choice'] else 1)
                     c = to_px(j['node'][None])[0]
                     cv2.drawMarker(out, (int(c[1]), int(c[0])), (255, 0, 255),
                                    cv2.MARKER_CROSS, 16, 2)
-                    text += f" {j['phase']}" + ('' if j['choice'] is None else
-                                                f" Ausgang {j['choice'] + 1}/{len(j['exits'])}")
+                    text += f" {j['phase']}"
+                    if j['choice'] is not None:
+                        text += f" Ausgang {j['choice'] + 1}/{len(j['exits'])}"
             cv2.putText(out, text, (5, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1,
                         cv2.LINE_AA)
             return out

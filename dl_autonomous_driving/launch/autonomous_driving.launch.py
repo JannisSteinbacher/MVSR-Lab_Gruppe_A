@@ -9,11 +9,13 @@ Includes, unchanged:
     dl_autonomous_driving/person_detection.launch.py  (sim, person_detector)
     yellow_line_unet/spur_folgen.launch.py            (detect, spur_folgen)
 
-The lane follower's /cmd_vel is remapped to /cmd_vel_lane; person_stop
-forwards it to /cmd_vel only while no tracked person is predicted to enter
-the driving corridor (parameters: config/person_stop.yaml). At the stairs,
-person_stop also holds in front of the walker's line until person_at_stairs
-reports the walker at the stairs (stairs:=false switches this off).
+The lane follower's /cmd_vel is remapped to /cmd_vel_lane. person_stop
+(parameters: config/person_stop.yaml) plans the speed along the lane
+follower's path /lane/path so that predicted persons are passed before or
+after them; a short corridor ahead of the robot stops it at once.
+At the stairs, person_stop also holds in front of the walker's line until
+person_at_stairs reports the walker at the stairs (stairs:=false switches
+this off).
 
 Three rqt_image_view windows:
     show_status        camera with boxes, STOP/DRIVE label and a bird's-eye

@@ -5,8 +5,8 @@ person_stop:
     #   robot at most 0.22 m/s, braking 0.5 m/s^2 -> 0.05 m / 0.45 s,
     #   camera 60 deg horizontal FOV, about 7 detections/s in the simulation.
 
-    # Drive on only after the corridor was free for this long (s). Prevents
-    # stop-and-go when a prediction flickers at the corridor edge.
+    # Drive on only after the hard-stop corridor was free for this long (s).
+    # Prevents stop-and-go when a prediction flickers at the corridor edge.
     release_delay: 0.5
 
     # Fail-safe: stop if the detector sends nothing for this long (s). Gazebo
@@ -20,20 +20,22 @@ person_stop:
     # Wheel odometry of the robot (not the simulator's ground-truth pose).
     odom_topic: /odom
 
+    # Planned path of the lane follower (nav_msgs/Path, odom frame). Older
+    # than path_timeout (s): plan along the arc of the current command. The
+    # lane follower sends it at 20 Hz, but its timer stalls up to ~0.65 s.
+    path_topic: /lane/path
+    path_timeout: 0.5
+
     corridor:
-      # Corridor length ahead of base_link (m): covers the distance driven
-      # within the horizon (0.22 m/s * 1.5 s = 0.33 m) plus braking (0.05 m)
-      # with a margin, and stays inside the well-observed range of the camera.
-      length: 1.0
+      # Hard stop, independent of the speed planner (section st): a person
+      # predicted within length m along the path within horizon s stops the
+      # robot at once (braking 0.45 s + ~0.2 s latency < 0.8 s).
+      length: 0.6
       # Half width (m): robot half width 0.09 + person radius 0.25 + 0.11
       # margin. Slightly wider than the half lane width (0.39 m), so a person
       # standing right next to the lane does not block, one on the lane does.
       half_width: 0.45
-      # Prediction horizon (s): the system needs ~0.2 s from image to command
-      # and 0.45 s to brake, i.e. 0.65 s; 1.5 s gives more than twice that.
-      # In 1.5 s the crossing walker covers 2 m, i.e. persons up to ~2.5 m to
-      # the side of the corridor that walk towards it are considered.
-      horizon: 1.5
+      horizon: 0.8
       # Prediction step (s): the crossing walker moves 0.135 m per step,
       # clearly less than the corridor width, so no crossing is skipped.
       time_step: 0.1
@@ -42,6 +44,130 @@ person_stop:
       # but never more than ~half a step, otherwise everyone would block.
       sigma_factor: 1.0
       max_margin: 0.3
+
+    st:
+      # Speed planning (st_planner.py). Planned path length (m) and sampling
+      # (m): 3 m is the far end of the lane follower's bird's-eye view;
+      # 0.05 m is a third of the distance the crossing walker covers per
+      # time step, so no crossing falls between two path samples.
+      length: 3.0
+      path_step: 0.05
+      # Prediction horizon and step (s). Passing a crossing takes the robot
+      # ~4.5 s (0.9 m blocked + robot length at 0.22 m/s); a shorter horizon
+      # would not show whether it fits before a person.
+      horizon: 4.0
+      time_step: 0.1
+      # Speed limit (m/s, Burger maximum) and acceleration/braking (m/s^2,
+      # same as the lane follower). speed_levels constant target speeds are
+      # tried between 0 and the current limit.
+      v_max: 0.22
+      accel: 0.5
+      speed_levels: 12
+      # Pass at least this long (s) before or after a person: covers the
+      # ~0.2 s from image to command and the timing error of the constant
+      # velocity prediction at walking speed.
+      time_buffer: 0.5
+      # Person/robot clearance, same meaning and values as in corridor:
+      # half_width + min(sigma_factor * sigma, max_margin).
+      half_width: 0.45
+      sigma_factor: 1.0
+      max_margin: 0.3
+      # Robot extent along the path from base_link (m): Burger collision box
+      # 0.14 m long, centred 0.032 m behind base_link.
+      robot_front: 0.038
+      robot_rear: 0.102
+      # Extra gap (m) when stopping in front of the first blocked cell.
+      stop_gap: 0.05
+
+    mod:
+      # Map of dynamics (map_of_dynamics.py): learns from confirmed,
+      # detected tracks; used by the speed planner.
+      enabled: true
+      # Stored on shutdown and every save_period (s), so it can be inspected.
+      # load_on_start false: every run learns from scratch (the most general
+      # case: nothing known about the persons beforehand). true: continue
+      # with the stored map; it is in the odom frame, so only valid for runs
+      # from the same spawn pose.
+      file: ~/.ros/dl_autonomous_driving/map_of_dynamics.json
+      save_period: 60.0
+      load_on_start: false
+      # Cell size (m): about one step of a walker per detection (1.35 m/s at
+      # ~7 detections/s = 0.19 m), smaller than the lane width.
+      cell_size: 0.25
+      # Counts halve after half_life s (sim time): a walker that changes its
+      # route is forgotten within some minutes.
+      half_life: 600.0
+      # Only tracks faster than this (m/s) count (standing persons have no
+      # direction); intervals between passes above max_interval (s) are not
+      # a rhythm.
+      min_speed: 0.2
+      max_interval: 30.0
+      # A path point is a learned crossing if the cells within
+      # hotspot_radius m were passed >= hotspot_passes times at more than
+      # crossing_angle degrees to the path.
+      hotspot_passes: 2.0
+      hotspot_radius: 0.3
+      crossing_angle: 45.0
+      # Expected next pass: last pass + interval_factor * predicted
+      # interval. The predicted interval is the one before the last (the
+      # crossing walker alternates 8 s and 4 s between passes; the square
+      # walker passes every 18 s), default_interval s if none learned yet.
+      # 0.7 leaves margin for a walker that turns early. Only while the
+      # crossing was passed within min(max_recent, recent_factor * interval)
+      # s: otherwise nobody walks there right now and nothing is blocked.
+      # The crossing is blocked only if the camera cannot see the walker's
+      # line on both sides as far as a walker gets before the robot is
+      # across. A learned pause spot on the walker's line replaces the
+      # rhythm (see pause_* below): blocked from the end of the pause plus
+      # the walk back, also while the line is in view if the person is seen
+      # standing there.
+      default_interval: 4.0
+      interval_factor: 0.7
+      recent_factor: 2.5
+      max_recent: 40.0
+      # Drive at most slow_speed (m/s) while approaching a learned crossing:
+      # its zone (half_width around it) between slow_distance and 0.3 m
+      # ahead. Closer, a free gap is crossed at full speed.
+      slow_distance: 1.0
+      slow_speed: 0.12
+      # New tracks start with the typical velocity of their cell if it was
+      # passed >= prior_passes times and one direction has >= prior_share of
+      # the passes; velocity std. dev. prior_sigma (m/s) instead of
+      # tracker.initial_speed_sigma.
+      prior_passes: 2.0
+      prior_share: 0.6
+      prior_sigma: 0.6
+      # How long persons stay away: return times (pass -> next pass in the
+      # opposite direction, per direction) and pauses. A track slower than
+      # pause_speed (m/s) stands; it walks on once it is pause_radius (m)
+      # away from where it stood. 0.4 m/s is well below walking speed
+      # (1.35 m/s) and above the speed noise of a standing person 3-4 m
+      # away; 0.5 m covers the position noise there. Pauses of the same spot
+      # within pause_radius are merged. A pause counts only if the track was
+      # measured standing for at least half of it (a turn at a corner only
+      # slows the track down briefly).
+      pause_speed: 0.4
+      pause_radius: 0.5
+      # Only pauses from pause_min to max_pause s count: the square walker
+      # turns for 0.5 s at its corners (no pause), the crossing walker pauses
+      # 1.4 s and 5.4 s at the ends of its line (incl. turning); longer
+      # stops are no walker's pause.
+      pause_min: 1.0
+      max_pause: 30.0
+      # Predicted pause = pause_factor * the shortest of the last
+      # pause_memory pauses at the spot: a person may come back a bit earlier
+      # than ever seen. Return times (pass until the person is back, mostly
+      # walking) use the shortest of the last pause_memory returns as is; the
+      # planner's time_buffer is their margin. A spot counts once its pauses
+      # (faded like passes) sum to pause_min_count, i.e. one pause within the
+      # last half_life.
+      pause_factor: 0.9
+      pause_memory: 8
+      pause_min_count: 0.5
+      # A person seen standing who is out of view is assumed to still stand
+      # there for at most standing_timeout s after last seen (the walkers'
+      # pauses are at most 5.4 s).
+      standing_timeout: 10.0
 
     tracker:
       # Spectral density of the white-noise acceleration (m^2/s^3). Walkers
@@ -62,6 +188,17 @@ person_stop:
       # (s). The crossing walker needs 0.7 s to cross the corridor and turns
       # around every ~2.6 s, so after 3 s the prediction is no longer useful.
       coast_time: 3.0
+      # Worst case while a visible track's velocity is unknown: the person
+      # walks straight to the nearest point of the path at approach_speed
+      # (m/s, the fastest walker; 0 = off). Planner and hard stop both use
+      # it, so a person stepping out from behind a corner is reacted to at
+      # the first detection, not ~0.5 s later. Unknown: fewer than
+      # unknown_hits detections (~0.5 s at 7/s) or velocity std. dev. above
+      # unknown_speed_sigma (m/s; it settles at ~0.5 after 3-4 detections,
+      # a map-of-dynamics prior starts at 0.6).
+      approach_speed: 1.35
+      unknown_hits: 4
+      unknown_speed_sigma: 0.7
 
     stairs:
       # Special case at the stairs (stairs_crossing.py), active only while the

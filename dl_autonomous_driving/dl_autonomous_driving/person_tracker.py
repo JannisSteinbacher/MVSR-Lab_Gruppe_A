@@ -21,11 +21,19 @@ seconds: a person who walked out of view is still there, and its predicted
 path is still checked against the robot's corridor. Tentative tracks (fewer
 than ``confirm_hits`` detections) never coast, so a single false detection
 cannot block the robot for seconds.
+
+New tracks: the velocity is known only after a few detections. Until then
+(``velocity_unknown``) the planner and the hard stop add a worst-case
+hypothesis: the person walks straight towards the robot's path at
+``approach_speed`` (``approach_positions``). Without it, a person stepping
+out from behind a corner is predicted to stand still until the velocity is
+estimated, and by then is already on the path.
 """
 
 from dataclasses import dataclass
 import itertools
-from typing import Callable, List, Sequence, Tuple
+import math
+from typing import Callable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -43,6 +51,9 @@ class TrackerConfig:
     confirm_hits: int = 3
     max_misses: int = 3
     coast_time: float = 3.0
+    approach_speed: float = 1.35
+    unknown_hits: int = 4
+    unknown_speed_sigma: float = 0.7
 
 
 @dataclass(frozen=True)
@@ -51,6 +62,25 @@ class Measurement:
 
     position: np.ndarray
     covariance: np.ndarray
+
+
+def approach_positions(position: np.ndarray, path: np.ndarray,
+                       times: np.ndarray, speed: float) -> np.ndarray:
+    """
+    Positions of a person walking straight to the nearest path point.
+
+    ``position`` and ``path`` (N x 2) in the same frame; the person keeps
+    walking in that direction after reaching the path. Returns K x 2 for the
+    K ``times`` (s from now).
+    """
+    position = np.asarray(position, float)
+    offset = np.asarray(path, float) - position
+    distance = np.hypot(offset[:, 0], offset[:, 1])
+    i = int(np.argmin(distance))
+    if distance[i] < 1e-6:
+        return np.tile(position, (len(times), 1))
+    direction = offset[i] / distance[i]
+    return position + np.outer(np.asarray(times, float) * speed, direction)
 
 
 def transition(dt: float, q: float) -> Tuple[np.ndarray, np.ndarray]:
@@ -70,10 +100,13 @@ class Track:
     """One tracked person: Kalman state, covariance and bookkeeping."""
 
     def __init__(self, track_id: int, measurement: Measurement, stamp: float,
-                 initial_speed_sigma: float) -> None:
-        """Start at the measured position with unknown velocity."""
+                 initial_speed_sigma: float,
+                 initial_velocity: Optional[np.ndarray] = None) -> None:
+        """Start at the measured position, velocity unknown or from a prior."""
         self.id = track_id
-        self.state = np.concatenate([measurement.position, np.zeros(2)])
+        velocity = np.zeros(2) if initial_velocity is None else \
+            np.asarray(initial_velocity, float)
+        self.state = np.concatenate([measurement.position, velocity])
         self.covariance = np.zeros((4, 4))
         self.covariance[:2, :2] = measurement.covariance
         self.covariance[2:, 2:] = np.eye(2) * initial_speed_sigma ** 2
@@ -98,10 +131,25 @@ class PersonTracker:
         self.config = config
         self.tracks: List[Track] = []
         self._ids = itertools.count(1)
+        # Optional: typical (velocity, std. dev.) at a floor position, e.g.
+        # from the map of dynamics. New tracks start with it instead of
+        # velocity 0 +- initial_speed_sigma.
+        self.velocity_prior: Optional[Callable[
+            [np.ndarray], Optional[Tuple[np.ndarray, float]]]] = None
 
     def is_confirmed(self, track: Track) -> bool:
         """Track has been detected often enough to be trusted."""
         return track.hits >= self.config.confirm_hits
+
+    def velocity_unknown(self, track: Track) -> bool:
+        """Visible track whose velocity is not yet estimated reliably."""
+        if self.config.approach_speed <= 0.0 or not track.visible:
+            return False
+        if track.hits < self.config.unknown_hits:
+            return True
+        sigma = math.sqrt(float(np.linalg.eigvalsh(
+            track.covariance[2:, 2:])[-1]))
+        return sigma > self.config.unknown_speed_sigma
 
     def predict(self, track: Track,
                 stamp: float) -> Tuple[np.ndarray, np.ndarray]:
@@ -138,8 +186,13 @@ class PersonTracker:
 
         for m, measurement in enumerate(measurements):
             if m not in matched_measurements:
+                velocity, sigma = None, self.config.initial_speed_sigma
+                if self.velocity_prior is not None:
+                    prior = self.velocity_prior(measurement.position)
+                    if prior is not None:
+                        velocity, sigma = prior
                 self.tracks.append(Track(next(self._ids), measurement, stamp,
-                                         self.config.initial_speed_sigma))
+                                         sigma, velocity))
 
     def _associate(self, measurements: Sequence[Measurement]
                    ) -> List[Tuple[int, int]]:

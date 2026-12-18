@@ -446,6 +446,13 @@ aus der Simulation.
 wenn er **mindestens so weit reicht** (Toleranz 0,2 m). So bleibt zum Beispiel eine Kurve
 gespeichert, die seitlich aus dem Bild läuft.
 
+**Plausibilität** (`deviation`): Weicht der neue Weg auf den ersten 1,2 m ab dem Roboter
+(`dev_check_len`) mehr als 0,25 m (`max_dev`) vom gespeicherten ab, wird er verworfen
+(Warnung im Log, im Debug-Bild rot, Text „Weg verworfen“). Grund: Verdeckt ein Mensch ein
+Stück einer gelben Linie, führt das Skelett durch die Lücke aus der Spur. Geprüft wird nur,
+soweit der gespeicherte Weg noch reicht (minus 0,3 m). Ist er fast abgefahren, wird jeder
+neue Weg übernommen, so bleibt der Roboter nie auf einem alten Weg hängen.
+
 **Pure Pursuit** (`follow_path`, 20 Hz):
 
 1. Den nächstgelegenen Wegpunkt suchen, nur vorwärts (höchstens 50 Punkte weiter).
@@ -471,8 +478,9 @@ Am Wegende (Sackgasse, nichts mehr zu sehen) hält der Roboter. Kommt länger al
 - Ein Ausgang bleibt nur, wenn er in mindestens **2/3** dieser Bilder in dieselbe Richtung
   zeigt (< 30°). So fallen Ausgänge durch Lücken in einer Linie weg.
 - Es müssen mindestens 2 Ausgänge übrig bleiben.
-- Kreuzungen im Umkreis von 0,8 m um eine schon erledigte Kreuzung (`visited`) werden
-  ignoriert. Solange eine Wand vermutet wird, werden keine Kreuzungen gespeichert.
+- Kreuzungen im Umkreis von 0,8 m um eine erledigte Kreuzung (`visited`) werden ignoriert,
+  bis der Roboter seitdem 1,5 m gefahren ist (`revisit_dist`). Kommt er danach zurück
+  (z.B. nach einer Sackgasse), wird dort neu gewählt. Solange eine Wand vermutet wird, werden keine Kreuzungen gespeichert.
 
 **Speichern** (`store_junction`): Mittelpunkt und Ausgänge in Odometrie-Koordinaten.
 Ab jetzt werden neu erkannte Wege verworfen.
@@ -604,6 +612,8 @@ Beschreibung aufgeführt. Wird dort ein Standardwert geändert, gilt der Wert au
 | `acc` | 0.5 m/s² | maximale Beschleunigung/Bremsung |
 | `smooth_path` | 0.15 m | Weg über so viele Meter glätten |
 | `lost_timeout` | 0.7 s | so lange ohne Maske → anhalten |
+| `max_dev` | 0.25 m | neuer Weg weicht mehr vom gespeicherten ab → verwerfen |
+| `dev_check_len` | 1.2 m | Abweichung auf so vielen Metern ab dem Roboter prüfen |
 
 **spur_folgen: Kreuzung**
 
@@ -613,6 +623,7 @@ Beschreibung aufgeführt. Wird dort ein Standardwert geändert, gilt der Wert au
 | `choose_dist` | 0.5 m | so weit vor dem Mittelpunkt wählen |
 | `exit_drive` | 0.5 m | so weit hinter dem Mittelpunkt wieder FOLGEN |
 | `turn_in_place` | 100° | Ausgang spitzer → anhalten und drehen |
+| `revisit_dist` | 1.5 m | erledigte Kreuzung erst nach so viel Fahrt wieder beachten |
 | `seed` | -1 | < 0 zufällig, sonst reproduzierbar |
 
 **spur_folgen: Wand**

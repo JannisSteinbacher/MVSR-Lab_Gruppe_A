@@ -6,7 +6,8 @@ from dl_autonomous_driving.camera_model import CameraModel
 from dl_autonomous_driving.corridor import (centre_line, check_tracks,
                                             CorridorConfig)
 from dl_autonomous_driving.odometry import OdometryBuffer, Pose2D
-from dl_autonomous_driving.person_tracker import (Measurement, PersonTracker,
+from dl_autonomous_driving.person_tracker import (approach_positions,
+                                                  Measurement, PersonTracker,
                                                   TrackerConfig)
 from dl_autonomous_driving.stop_logic import PersonStopLogic
 import numpy as np
@@ -178,6 +179,34 @@ def test_visible_person_walking_away_does_not_block():
     tracker = PersonTracker(TrackerConfig())
     stamp = walk(tracker, (0.8, 0.8), (0.0, 1.35), frames=4)
     assert conflict_times(tracker, stamp) == [None]
+
+
+def test_approach_positions_walk_to_nearest_path_point():
+    path = np.array([[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]])
+    positions = approach_positions(np.array([1.0, 2.0]), path,
+                                   np.array([0.0, 1.0, 2.0]), 1.0)
+    np.testing.assert_allclose(positions, [[1.0, 2.0], [1.0, 1.0],
+                                           [1.0, 0.0]])
+
+
+def test_new_person_beside_lane_blocks_until_velocity_known():
+    tracker = PersonTracker(TrackerConfig())
+    # Just stepped out from behind a corner, 1 m beside the path: may be
+    # walking towards it, the velocity is not known yet.
+    tracker.update(0.0, [measurement(0.6, 1.0)], always_visible)
+    assert tracker.velocity_unknown(tracker.tracks[0])
+    (time,) = conflict_times(tracker, 0.0)
+    assert time is not None and time <= CORRIDOR.horizon
+    # Seen standing for a while: velocity known, no conflict any more.
+    stamp = walk(tracker, (0.6, 1.0), (0.0, 0.0), frames=8, t0=FRAME_DT)
+    assert not tracker.velocity_unknown(tracker.tracks[0])
+    assert conflict_times(tracker, stamp) == [None]
+
+
+def test_approach_hypothesis_can_be_switched_off():
+    tracker = PersonTracker(TrackerConfig(approach_speed=0.0))
+    tracker.update(0.0, [measurement(0.6, 1.0)], always_visible)
+    assert conflict_times(tracker, 0.0) == [None]
 
 
 # --- stop decision -------------------------------------------------------

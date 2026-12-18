@@ -15,7 +15,7 @@ wheel odometry (`/odom`) is used.
 | Drive the course autonomously, stay between the yellow lines | `spur_folgen`: bird's-eye view, lane centreline, pure pursuit |
 | No simulation pose for driving decisions | only camera + wheel odometry |
 | Detect persons, avoid collisions | `person_detector` + `person_stop` (tracking, path prediction, driving corridor) |
-| Stop in time, wait while blocked, drive on when free | `person_stop` gates the lane follower's velocity command |
+| Stop in time, wait while blocked, drive on when free | `person_stop` plans the speed along the lane follower's path; a short corridor stops it at once |
 
 ## Contents
 
@@ -39,18 +39,22 @@ wheel odometry (`/odom`) is used.
                  │ /yellow_lines/mask                            │ /person_detector/detections
                  ▼                                               │ (floor position per person)
   yellow_line_unet/spur_folgen  ◄── /odom ──►                    ▼
-                 │ /cmd_vel_lane              dl_autonomous_driving/person_stop
-                 └──────────────────────────► (tracking, prediction, corridor check)
-                                                                 │ /cmd_vel (gated)
+                 │ /cmd_vel_lane, /lane/path  dl_autonomous_driving/person_stop
+                 └──────────────────────────► (tracking, prediction, speed planning,
+                                               learned crossing points)
+                                                                 │ /cmd_vel
                                                                  ▼
                                                     TurtleBot3 in Gazebo
 ```
 
-- The **lane follower** decides where to drive and publishes its command on
-  `/cmd_vel_lane` (remapped from `/cmd_vel` by the launch file).
-- **`person_stop`** forwards that command to `/cmd_vel` while the driving
-  corridor is free and sends zero velocity while a person is predicted to
-  enter it.
+- The **lane follower** decides where to drive. It publishes its command on
+  `/cmd_vel_lane` (remapped from `/cmd_vel` by the launch file) and the path
+  it is about to follow on `/lane/path`.
+- **`person_stop`** decides how fast to drive. It plans the speed along
+  that path so that the robot passes in front of or behind every predicted
+  person; the steering is scaled to keep the lane follower's curve. A short
+  corridor right ahead of the robot stops it at once if a person is
+  predicted to enter it.
 - A single `rqt_image_view` window shows the camera image with person boxes,
   a red **STOP** / green **DRIVE** label and a bird's-eye view of the corridor
   and the tracked persons.
@@ -66,10 +70,12 @@ MVSR-Lab/
 │   │   ├── person_detector_node.py   node: camera -> person detections + floor positions
 │   │   ├── yolo_person_detector.py   YOLO wrapper (person class only)
 │   │   ├── ground_projection.py      pixel -> floor position (pinhole model, pitch compensated)
-│   │   ├── person_stop_node.py       node: gates /cmd_vel on predicted person conflicts
+│   │   ├── person_stop_node.py       node: plans /cmd_vel around predicted persons
 │   │   ├── person_tracker.py         Kalman tracking of persons in the odom frame
 │   │   ├── camera_model.py           detection -> floor position + uncertainty, field of view
 │   │   ├── corridor.py               path prediction vs. driving corridor
+│   │   ├── st_planner.py             speed planning in space and time
+│   │   ├── map_of_dynamics.py        learned walking routes and crossing points
 │   │   ├── stairs_crossing.py        stairs special case: wait before the walker's line
 │   │   ├── person_at_stairs_node.py  node: stairs detector -> is the walker at the stairs?
 │   │   ├── person_at_stairs.py       image logic of person_at_stairs (zones, direction)
@@ -251,7 +257,8 @@ The status window shows `/person_stop/status_image`:
 - top left: number of persons and inference time; boxes with distance
 - top right: red **STOP** or green **DRIVE** with the reason (`path clear`,
   `person crossing in 0.8 s`, `person in path`, `… (out of view)`,
-  `no detector data`)
+  `no detector data`), and the planned speed and the chosen
+  profile, e.g. `0.12 m/s: stop at 0.85 m | yield to 3`.
 - bottom right: bird's-eye view. The robot is the white square, cyan lines
   show the camera's field of view, the blue band is the driving corridor.
   Persons are dots (filled: detected, ring: out of view) with their predicted
@@ -366,19 +373,101 @@ immediately. For tracks out of view, a second hypothesis is checked: the
 person turns around now and comes back, as the walkers do at the end of their
 paths.
 
-**3. Driving corridor**
+**3. Hard-stop corridor**
 ([corridor.py](dl_autonomous_driving/dl_autonomous_driving/corridor.py)). The
-corridor is the area the robot will drive over next: 1 m long, ±0.45 m wide
-(robot half width + person radius + margin), bent like the lane follower's
-current command. Every track is predicted in 0.1 s steps over 1.5 s. The
-robot stops if a predicted position comes closer to the corridor centre line
-than the half width plus an uncertainty margin (1 σ, at most 0.3 m).
+corridor is the area the robot drives over right away: 0.6 m along the
+planned path, ±0.45 m wide (robot half width + person radius + margin).
+Every track is predicted in 0.1 s steps over 0.8 s (braking 0.45 s + about
+0.2 s latency). The robot stops at once if a predicted position comes closer
+to the corridor centre line than the half width plus an uncertainty margin
+(1 σ, at most 0.3 m). It is the safety net under the speed planner (5.).
 
 **4. Decision**
 ([stop_logic.py](dl_autonomous_driving/dl_autonomous_driving/stop_logic.py)).
-STOP while there is a conflict; DRIVE again 0.5 s after the corridor became
-free. Fail-safe: STOP if the detector sends nothing for 3 s (also at startup
-while the models load). While stopped, zero velocity is published at 20 Hz.
+STOP while there is a conflict in the corridor; free again 0.5 s after the
+corridor became free, then the planner decides the speed. Fail-safe: STOP if
+the detector sends nothing for 3 s (also at startup while the models load).
+
+**5. Speed planning**
+([st_planner.py](dl_autonomous_driving/dl_autonomous_driving/st_planner.py)).
+STOP/DRIVE alone cannot pass *in front of* a person who is still far away,
+and it drives on at full speed right after a stop. The planner keeps the
+lane follower's path and only chooses the speed (path–velocity
+decomposition):
+
+- The path from `/lane/path` (3 m, in 0.05 m steps) and the next 4 s (in
+  0.1 s steps) form a grid of path position × time (ST graph). Every track is
+  predicted as in 3. and marks the cells where it is closer to the path than
+  the half width plus its uncertainty. Each blocked cell is widened by
+  ±0.5 s for latency and prediction errors.
+- Candidates: 12 constant target speeds between 0 and the lane follower's
+  speed, plus "stop 5 cm before the first blocked cell", all with the
+  acceleration limit (0.5 m/s²). The one that gets furthest in 4 s without
+  touching a blocked cell wins. So the robot drives on if it passes in
+  front of a person in time, slows down to arrive after the person has
+  passed, or stops in front of the person's route.
+- Once the robot has decided to let a person pass first, it keeps that
+  decision until the person has left the path, so a slightly changed
+  prediction cannot make it start in front of the person after all.
+- The steering of the lane follower is scaled with the speed, so the robot
+  stays on the same curve. The hard-stop corridor (3.) and the stop logic
+  (4.) stay active as a safety net.
+
+**6. Learned crossing points, map of dynamics**
+([map_of_dynamics.py](dl_autonomous_driving/dl_autonomous_driving/map_of_dynamics.py)).
+The camera sees only 60°, so a walker coming from the side is often seen too
+late. The robot therefore learns where and how often persons walk:
+
+- Every confirmed, detected track adds a pass to the 0.25 m cell it enters
+  (with direction, speed and time). Counts halve every 10 minutes.
+- A point of the planned path is a **learned crossing** if persons passed
+  near it at least twice, mostly across the path (> 45°). The rhythm of the
+  walker is learned from the times between passes (alternating pauses, e.g.
+  8 s and 4 s, are predicted from the interval before the last one).
+- Approaching a learned crossing, the robot drives at most 0.12 m/s while
+  the crossing point is 1.45–0.75 m ahead, so the camera has more time to
+  see a walker.
+- If the walker passed there recently and the camera cannot see the walker's
+  line on both sides far enough, the crossing is blocked in the ST graph
+  from the expected next pass on (a "phantom" person). The robot crosses
+  only in a gap of the walker's rhythm, and at full speed. Crossing from a
+  standstill in front of the line takes about 6 s, longer than the 4 s
+  horizon: if the next pass is expected beyond the horizon but before the
+  robot could be across, the crossing is blocked anyway, so the robot does
+  not drive into it and stop on the walker's line.
+- **How long persons stay away.** Two things are learned:
+  - *Return time per direction*: when a cell is passed again in the
+    opposite direction, the time since the previous pass is stored for the
+    direction of that pass (walk out + pause + walk back). This needs only
+    the crossing itself in view, which is all the camera sees when the lane
+    crosses a walker's line at a right angle.
+  - *Pauses*: a track seen walking, then standing (below 0.4 m/s) and then
+    walking off (0.5 m away) adds its pause duration to that spot, and
+    whether it turned back. A track that was measured standing for less than
+    half of the time only slowed down (e.g. turning at a corner) and does not
+    count.
+
+  The crossing walker pauses 5.4 s at one end of its line and 1.4 s at the
+  other (both incl. turning). The next pass is then predicted, in this order:
+  from a person **seen standing** at a pause spot (end of the learned pause,
+  0.9 × the shortest one seen, plus the walk back; this also applies while
+  the line is in view, because the tracker cannot know when somebody starts
+  walking); from the **learned return time** for the direction of the last
+  pass (the shortest of the last 8, taken from the map cell at the robot's
+  path: farther along the walker's line the person turns back sooner; the
+  planner's 0.5 s time buffer is the margin); or from a **pause spot ahead** of the last pass
+  where persons turn back (walk there, pause, walk back). So after the walker
+  passed towards the 5.4 s end, the robot knows it has about 7 s to cross;
+  towards the other end, it waits. If the person does not come back as
+  learned, the prediction is dropped and the rhythm applies again.
+- New tracks start with the typical walking velocity of their cell instead
+  of zero, so their prediction is right after the first detections.
+- Every run starts with an **empty map** and learns from scratch (the most
+  general case: nothing is known about the persons beforehand). The map is
+  saved every minute and on shutdown to
+  `~/.ros/dl_autonomous_driving/map_of_dynamics.json` for inspection. With
+  `mod.load_on_start: true` the next run continues with it; it is in the
+  odom frame, so this only fits runs from the same spawn pose.
 
 All values and their justification (walker speeds, braking distance, system
 delay, camera geometry) are in
@@ -390,9 +479,13 @@ delay, camera geometry) are in
 | `/camera/camera_info` (in) | `sensor_msgs/CameraInfo` | field of view |
 | `/odom` (in) | `nav_msgs/Odometry` | wheel odometry |
 | `/cmd_vel_lane` (in) | `geometry_msgs/TwistStamped` | lane follower command |
-| `/cmd_vel` (out) | `geometry_msgs/TwistStamped` | gated command to the robot |
+| `/lane/path` (in) | `nav_msgs/Path` | lane follower's path ahead (odom frame) |
+| `/cmd_vel` (out) | `geometry_msgs/TwistStamped` | command to the robot |
 | `/person_stop/stop` (out) | `std_msgs/Bool` | true while stopped |
 | `/person_stop/status_image` (out) | `sensor_msgs/Image` | status label + bird's-eye view |
+| `/person_stop/st_graph` (out) | `sensor_msgs/Image` | ST graph: blocked cells, candidate and chosen speed profiles |
+| `/person_stop/map_of_dynamics` (out) | `nav_msgs/OccupancyGrid` | passes per cell (odom frame, for RViz) |
+| `/person_stop/map_of_dynamics_arrows` (out) | `visualization_msgs/MarkerArray` | main walking direction per cell, learned pause spots with durations |
 | `/person_at_stairs/at_stairs` (in) | `std_msgs/Bool` | walker at the stairs (6.4) |
 | `/person_at_stairs/stairs_visible` (in) | `std_msgs/Bool` | stairs in view (6.4) |
 
@@ -438,7 +531,9 @@ the camera shows the person at the stairs. No timing of the walker is used:
    again. Fallback: after 30 s of waiting the normal behaviour applies.
 
 Without the `person_at_stairs` node (`stairs:=false`) the robot behaves as
-in 6.3. The crossing point is drawn as a magenta line in the bird's-eye
+in 6.3. A hold of the stairs special case has priority over the
+speed planner (zero is sent); in `pass` the planner and the learned
+crossings (6.3, parts 5 and 6) still decide the speed. The crossing point is drawn as a magenta line in the bird's-eye
 view; the status shows `stairs: approach / wait / pass`. Parameters and
 their justification: `stairs:` in
 [person_stop.yaml](dl_autonomous_driving/config/person_stop.yaml) and
@@ -452,9 +547,15 @@ source setup_env.sh
 cd dl_autonomous_driving && python3 -m pytest test
 ```
 
-47 tests: floor projection, odometry, tracker, camera model, corridor, stop
-decision, stairs image logic and stairs state machine, plus `flake8` and
-`pep257` style checks.
+79 tests: floor projection, odometry, tracker, camera model, corridor, stop
+decision, stairs image logic and stairs state machine, ST speed planner
+(stop before a standing person, pass in front of / wait for a crossing
+person, keep and release a yield decision, brake for an oncoming person) and
+map of dynamics (learn a crossing and its rhythm, walking along the path is
+no crossing, decay, velocity prior, save/load, learn pauses and return
+times per direction, return of a person seen pausing, overdue returns,
+slowing down is no pause, crossings blocked beyond the horizon), plus
+`flake8` and `pep257` style checks.
 
 **Distance estimation**, validated against the scripted trajectory of
 `warehouse_walker` (for evaluation only; robot standing at its spawn pose,
@@ -484,27 +585,69 @@ detections/s; "stall" = no camera frames while the person is near the path):
 | back and forth without pauses (worst case) | no / yes | 1.49 m / 1.28 m | safe; the robot waits about 0.5 m before the walker's line |
 | real `warehouse_crossing_walker` timing | no / yes | 0.25 m / 0.25 m | stops correctly for the first pass, but drives on during the walker's 1.4 s pause and gets too close on the next pass |
 
-These tests do not replace a test in the full Gazebo simulation (see 8.).
+**Full simulation, mode `stop` vs. `st`** (`stop`, STOP/DRIVE only with a
+1 m / 1.5 s corridor, was the previous behaviour; it has since been removed):
+same seed (7) and start pose,
+360 s simulated time each, both walkers active. Evaluation only: the robot
+pose comes from Gazebo, the walker positions from their scripted waypoints
+in the world file. Distances are centre to centre; below about 0.35 m (robot
+half length 0.1 m + person radius 0.25 m) the two touch. The `st` run
+started with the map of dynamics learned in the `stop` run.
+
+| Mode | Driven | Standing | Closest to `warehouse_walker` | Closest to `warehouse_crossing_walker` | Approaches below 0.6 m |
+| --- | --- | --- | --- | --- | --- |
+| `stop` | 64.0 m | 9 % | 0.09 m | 0.03 m | 5 |
+| `st` | 60.4 m | 9 % | 0.49 m | 0.61 m | 1 |
+
+In mode `stop` both near-collisions happen while the robot drives at
+0.16–0.20 m/s: the square walker turns its corner at (4, 4) into the robot,
+and the crossing walker comes back while the robot is on its line. In mode
+`st` the robot stands still at both moments.
+
+**Speed planner (`st`) with pause and return learning, empty map per run**
+(`mod.load_on_start: false`, the default), 360 s each:
+
+| Seed | Driven | Standing | Closest to `warehouse_walker` | Closest to `warehouse_crossing_walker` | Below 0.6 m while driving |
+| --- | --- | --- | --- | --- | --- |
+| 7 | 53.1 m | 12 % | 0.52 m | 0.54 m | 1 |
+| 3 | 48.8 m | 22 % | 0.34 m | 0.58 m | 1 |
+
+Both runs learn the crossing walker's pauses within the first minutes:
+5.0–5.7 s at the south end of its line and 1.0–1.5 s at the north end. All
+other approaches below 0.6 m happen while the robot stands and the walker
+passes it. The two while driving:
+- seed 7, 0.54 m: the robot has crossed the line and the walker passes
+  behind it.
+- seed 3, 0.34 m: the robot drives south across the square walker's path at
+  (3.2, 0). The walker comes from the side, outside the 60° camera view, and
+  passes just behind the robot. A camera-only robot cannot see this.
+
+The square walker's 0.5 s corner turn is still sometimes learned as a
+1.0–1.4 s pause; it does not turn back there, so it gives no return
+prediction. An intermediate version took return times from the map cell
+passed last, which is farther along the walker's line, and multiplied them
+by 0.9. That underestimated the gap after the walker heads to the south end
+by about 2 s, so the robot did not cross and stood 70 % of the time; fixed
+by taking the cell at the robot's path and dropping the factor for return
+times. Two seeds per configuration; more are still open (see 8.).
 
 ## 8. Further work
 
 **Driving decision**
 
-- [ ] **Crossing decision near a walker's line.** First version for the
-  stairs walker in 6.4; still to be tested in the full Gazebo simulation.
-  Once the robot is within
-  about 0.6 m of a walker's line, the camera no longer sees the line to the
-  side. The robot then needs about 4 s to pass it, and the crossing walker
-  can return within 4 s (see the table in 7.). Options: remember where
-  persons crossed the corridor and stop at least ~0.8 m before such a point
-  until there is time to pass; or drive on right after a person has passed,
-  only if they were seen walking towards the far end of their path.
-- [ ] **Test `person_stop` in the full Gazebo simulation** with both walkers
-  and record the closest approach per pass for the evaluation.
-- [ ] **Speed ramp after a stop.** The lane follower does not know it was
-  stopped and continues at its previous speed.
-- [ ] **Slower driving near persons** (e.g. 0.1 m/s while a track is within
-  2.5 m) as an extra safety margin.
+- [x] **Crossing decision near a walker's line.** Speed planner: learned
+  crossing points with the walker's rhythm (6.3, part 6), in addition to the
+  stairs special case (6.4).
+- [x] **Test `person_stop` in the full Gazebo simulation**: first comparison
+  `stop` vs. `st` in 7.
+- [ ] **More simulation runs** (several seeds, longer runs) for the
+  evaluation, with the closest approach per pass.
+- [x] **Speed ramp after a stop.** The planner accelerates with 0.5 m/s².
+- [x] **Slower driving near persons.** The planner slows down in front of
+  predicted persons and before learned crossings.
+- [ ] **Stairs special case and learned crossings** handle the same walker
+  twice. If the learned crossings prove themselves in more runs, the stairs
+  special case could be dropped (one model less).
 - [ ] **Fine-tune YOLO on persons from the simulation**, especially partly
   visible ones at the image border, which the pretrained model detects late.
 - [ ] Confirm with the instructor that wheel odometry (`/odom`) is allowed;

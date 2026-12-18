@@ -24,3 +24,5 @@ polars==2.1.0
 nvidia-ml-py==13.615.71
 ultralytics-thop==2.2.5
 ultralytics-platform==0.1.111
+# Linear assignment for ByteTrack (yolo_detector detect node).
+lap>=0.5.12

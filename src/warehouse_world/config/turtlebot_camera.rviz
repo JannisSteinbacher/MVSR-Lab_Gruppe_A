@@ -172,6 +172,18 @@ Visualization Manager:
         Reliability Policy: Reliable
         Value: /lane/birdseye
       Value: true
+    - Class: rviz_default_plugins/MarkerArray
+      Enabled: true
+      Name: MarkerArray
+      Namespaces:
+        pauses: true
+      Topic:
+        Depth: 5
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /person_stop/map_of_dynamics_arrows
+      Value: true
   Enabled: true
   Global Options:
     Background Color: 48; 48; 48
