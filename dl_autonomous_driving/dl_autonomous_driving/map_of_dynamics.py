@@ -41,7 +41,12 @@ Uses:
                        precise than the rhythm and aware of the direction;
                        dropped once the person is overdue, then the rhythm
                        applies.
-    prior()            typical velocity at a position, the initial velocity
+    leaver_return()    earliest time the person of the last pass can be
+                       back: its distance at the last measurement, walked
+                       back at once. Keeps a crossing free while the camera
+                       sees that person walk away, also before any rhythm
+                       or return time is learned (a walker passing once).
+    prior()           typical velocity at a position, the initial velocity
                        of a new track if one direction clearly dominates
                        there.
 
@@ -50,11 +55,12 @@ the odom frame, which is only consistent between runs that start at the same
 spawn pose (wheel odometry drifts ~1 cm over 75 m in the simulation).
 """
 
+import dataclasses
 from dataclasses import dataclass
 import json
 import math
 import os
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -89,6 +95,24 @@ def cross(a: Sequence2, b: Sequence2) -> float:
     return float(a[0] * b[1] - a[1] * b[0])
 
 
+def leaving_crossing(position: Sequence2, velocity: Sequence2,
+                     crossing: Sequence2, direction: Sequence2,
+                     tolerance: float) -> bool:
+    """
+    Tell whether a person walks away from a crossing along the walker's line.
+
+    ``crossing``: crossing point, ``direction``: walking direction of its
+    last pass (unit vector), both odom frame. The person is on the line
+    through the crossing (at most ``tolerance`` m beside it, at most
+    MAX_REACH m along it) and moves away from the crossing point.
+    """
+    offset = np.asarray(position, float) - np.asarray(crossing, float)
+    if abs(cross(direction, offset)) > tolerance \
+            or abs(float(np.dot(offset, direction))) > MAX_REACH:
+        return False
+    return float(np.dot(velocity, offset)) > 0.0
+
+
 def direction_bin(angle: float) -> int:
     """Index of the direction bin of a heading (rad)."""
     return int(round(angle / (2.0 * math.pi / BINS))) % BINS
@@ -111,6 +135,8 @@ class MoDConfig:
     max_recent: float = 40.0
     slow_distance: float = 1.0
     slow_speed: float = 0.12
+    person_radius: float = 0.25
+    hold_clearance: float = 0.3
     prior_passes: float = 2.0
     prior_share: float = 0.6
     prior_sigma: float = 0.6
@@ -122,6 +148,7 @@ class MoDConfig:
     pause_memory: int = 8
     pause_min_count: float = 0.5
     standing_timeout: float = 10.0
+    free_margin: float = 0.5
 
 
 class Cell:
@@ -129,7 +156,8 @@ class Cell:
 
     __slots__ = ('passes', 'directions', 'speed', 'last_pass',
                  'last_interval', 'prev_interval', 'last_direction',
-                 'returns', 'pause_count', 'turn_count', 'pauses', 'stamp')
+                 'returns', 'pause_count', 'turn_count', 'pauses', 'stamp',
+                 'last_track')
 
     def __init__(self, now: float) -> None:
         """Create an empty cell."""
@@ -147,6 +175,7 @@ class Cell:
         self.turn_count = 0.0            # of these: went back afterwards
         self.pauses: List[float] = []    # recent pause durations (s)
         self.stamp = now
+        self.last_track: Optional[int] = None  # track of the last pass
 
     def next_interval(self) -> float:
         """Predicted time between the last and the next pass (NaN: unknown)."""
@@ -174,6 +203,105 @@ class Crossing:
     back_latest: float = math.nan
     # Time of the pass these return times count from (nearest cell).
     back_from: float = math.nan
+    # Arc length (m) of the walker's line nearest to the robot: the first
+    # cell walked across the path (or pause spot in the crossing), projected
+    # onto it. Before s if the
+    # crossing has several lines (a corner where the walker steps onto the
+    # lane, merged with a curve of the path behind it). NaN: as s.
+    near_s: float = math.nan
+    # Track that made the last pass (this run only), None if unknown.
+    last_track: Optional[int] = None
+
+    def hold_start(self, person_radius: float, clearance: float,
+                   stop_gap: float) -> float:
+        """
+        First blocked arc length (m) for the robot front.
+
+        A planner that stops ``stop_gap`` before the first blocked cell then
+        keeps ``clearance`` between the robot front and the body edge of a
+        person (``person_radius``) on the nearest part of the walker's line.
+        """
+        near = self.s if math.isnan(self.near_s) else self.near_s
+        return near - person_radius - clearance + stop_gap
+
+
+@dataclass(eq=False)
+class HeldCrossing:
+    """A learned crossing close ahead, fixed in the odom frame (by identity)."""
+
+    near: np.ndarray        # nearest point of the walker's line (hold point)
+    centre: np.ndarray      # crossing point (Crossing.position)
+    seen: float             # last time the map reported it
+    # When the robot decided to drive across (NaN: not decided). Kept by
+    # person_stop_node, see free_margin.
+    committed: float = math.nan
+
+
+class CrossingMemory:
+    """
+    Keeps learned crossings close ahead in place.
+
+    The map reports a crossing at the middle of its strongest 0.25 m cells.
+    Cells that are passed again shift that point by 0.1-0.2 m from one cycle
+    to the next, and with it the hold point and the time the robot needs to
+    get across. A robot waiting in front of the crossing then creeps closer
+    with every pass, or starts to cross and stops on the walker's line.
+
+    Once the hold point of a crossing is ``latch_distance`` m ahead or
+    closer, its geometry (nearest point of the walker's line and crossing
+    point, odom frame) is frozen. Later reports of the same crossing (within
+    ``match_radius`` m) keep the map's timing (passes, rhythm, return times)
+    but get the frozen geometry, projected onto the current path. A crossing
+    the map has not reported for ``timeout`` s is forgotten.
+    """
+
+    def __init__(self, latch_distance: float, match_radius: float = 0.5,
+                 timeout: float = 2.0) -> None:
+        """Create an empty memory."""
+        self.latch_distance = latch_distance
+        self.match_radius = match_radius
+        self.timeout = timeout
+        self.held: List[HeldCrossing] = []
+
+    def stabilize(self, crossings: Sequence['Crossing'], path: np.ndarray,
+                  step: float, now: float, hold_start
+                  ) -> List[Tuple['Crossing', Optional[HeldCrossing]]]:
+        """
+        Crossings with frozen geometry where it is held.
+
+        ``path``: odom frame, starting at the robot, spacing ``step``;
+        ``hold_start(crossing)``: first blocked arc length (m) of a
+        crossing. Returns (crossing, held entry or None) per crossing.
+        """
+        self.held = [h for h in self.held if now - h.seen <= self.timeout]
+        free = list(self.held)
+        out = []
+        for crossing in crossings:
+            held = min((h for h in free if np.hypot(
+                *(h.centre - crossing.position)) <= self.match_radius),
+                key=lambda h: np.hypot(*(h.centre - crossing.position)),
+                default=None)
+            if held is None:
+                if hold_start(crossing) > self.latch_distance:
+                    out.append((crossing, None))
+                    continue
+                near_index = min(int(round(
+                    (crossing.s if math.isnan(crossing.near_s)
+                     else crossing.near_s) / step)), len(path) - 1)
+                held = HeldCrossing(near=path[near_index].copy(),
+                                    centre=crossing.position.copy(),
+                                    seen=now)
+                self.held.append(held)
+            else:
+                free.remove(held)
+            held.seen = now
+            centre = int(np.argmin(np.hypot(*(path - held.centre).T)))
+            near = int(np.argmin(np.hypot(*(path - held.near).T)))
+            out.append((dataclasses.replace(
+                crossing, s=centre * step, index=centre,
+                position=held.centre.copy(),
+                near_s=min(near, centre) * step), held))
+        return out
 
 
 @dataclass(frozen=True)
@@ -222,6 +350,8 @@ class MapOfDynamics:
         self._standing: Dict[int, Standing] = {}
         # Track id -> (time, heading) when last seen walking.
         self._moving: Dict[int, Tuple[float, float]] = {}
+        # Track id -> (time, position, speed) of its last measurement.
+        self._seen: Dict[int, Tuple[float, np.ndarray, float]] = {}
 
     # --- Learning -------------------------------------------------------
 
@@ -264,6 +394,7 @@ class MapOfDynamics:
             previous = self._last_cell.get(track_id)
             self._last_cell[track_id] = key
             speed = float(np.hypot(*velocity))
+            self._seen[track_id] = (now, np.array(position, float), speed)
             pause = self._observe_pause(track_id, np.asarray(position, float),
                                         np.asarray(velocity, float), now)
             if pause is not None:
@@ -274,7 +405,7 @@ class MapOfDynamics:
                     < REPEAT_GUARD:
                 continue
             self._counted[(track_id, key)] = now
-            self._add_pass(key, velocity, speed, now)
+            self._add_pass(key, velocity, speed, now, track_id)
         for track_id in list(self._last_cell):
             if track_id not in alive:
                 del self._last_cell[track_id]
@@ -285,6 +416,8 @@ class MapOfDynamics:
                           if now - s.last_seen <= c.standing_timeout}
         self._moving = {i: m for i, m in self._moving.items()
                         if now - m[0] <= c.max_pause}
+        self._seen = {i: m for i, m in self._seen.items()
+                      if now - m[0] <= c.max_recent}
         return ended
 
     def _observe_pause(self, track_id: int, position: np.ndarray,
@@ -338,7 +471,7 @@ class MapOfDynamics:
         cell.pauses = (cell.pauses + [duration])[-self.config.pause_memory:]
 
     def _add_pass(self, key: Key, velocity: np.ndarray, speed: float,
-                  now: float) -> None:
+                  now: float, track_id: Optional[int] = None) -> None:
         cell = self.cells.get(key)
         if cell is None:
             cell = self.cells[key] = Cell(now)
@@ -357,6 +490,7 @@ class MapOfDynamics:
             cell.returns[back] = (cell.returns.get(back, []) + [gap])[
                 -self.config.pause_memory:]
         cell.last_direction = angle
+        cell.last_track = track_id
         if MIN_INTERVAL < gap < self.config.max_interval:
             cell.prev_interval, cell.last_interval = cell.last_interval, gap
         elif gap >= self.config.max_interval:
@@ -394,7 +528,9 @@ class MapOfDynamics:
         A path point is part of a crossing if the cells around it were passed
         at least ``hotspot_passes`` times by persons walking at more than
         ``crossing_angle`` to the path direction. Neighbouring points are
-        merged; each crossing is reported at its strongest point.
+        merged; each crossing is reported at the middle of its strongest
+        points, and ``near_s`` says where the first of its cells walked
+        across lies along the path.
         """
         c = self.config
         if len(path) < 2 or not self.cells:
@@ -405,11 +541,20 @@ class MapOfDynamics:
             >= math.sin(math.radians(c.crossing_angle))
         scores = np.zeros(len(path))
         near = []
+        # Per path point: centres of the cells walked across there, each on
+        # its own as often as a hotspot needs (single passes are mostly
+        # tracking noise beside the walker's line).
+        walked = []
         for i, point in enumerate(path):
-            cells = self._near(point, c.hotspot_radius, now)
+            items = self._near_items(point, c.hotspot_radius, now)
+            cells = [cell for _, cell in items]
             near.append(cells)
             scores[i] = sum(float(cell.directions[across[i]].sum())
                             for cell in cells)
+            walked.append([self.centre(key) for key, cell in items
+                           if cell.directions[across[i]].sum()
+                           >= c.hotspot_passes])
+        spots = [spot.position for spot in self.pause_spots(now)]
         hot = scores >= c.hotspot_passes
         out = []
         i = 0
@@ -420,7 +565,12 @@ class MapOfDynamics:
             j = i
             while j + 1 < len(path) and hot[j + 1]:
                 j += 1
-            best = i + int(np.argmax(scores[i:j + 1]))
+            # Middle of the strongest points: neighbouring points often have
+            # the same score (same cells in reach); the first of them would
+            # jump by up to a cell as the path samples move with the robot.
+            run = scores[i:j + 1]
+            top = np.flatnonzero(run >= run.max() - 1e-9)
+            best = i + int(round(float(top.mean())))
             cells = list({id(cell): cell for k in range(i, j + 1)
                           for cell in near[k]}.values())
             # Rhythm of the most-passed cell that has one.
@@ -451,6 +601,16 @@ class MapOfDynamics:
                 b = direction_bin(nearest.last_direction)
                 back = [t for k in (b - 1, b, b + 1)
                         for t in nearest.returns.get(k % BINS, [])]
+            # Nearest cell of the walker's line along the path (or learned
+            # pause spot in the crossing, e.g. the corner where the walker
+            # turns onto the lane): the path point closest to its centre.
+            centres = [centre for k in range(i, j + 1)
+                       for centre in walked[k]] + [
+                spot for spot in spots
+                if np.min(np.hypot(*(path[i:j + 1] - spot).T))
+                <= c.hotspot_radius]
+            near_s = min((float(np.argmin(np.hypot(*(path - centre).T)))
+                          * step for centre in centres), default=best * step)
             out.append(Crossing(
                 s=best * step, index=best, position=path[best].copy(),
                 passes=float(scores[best]),
@@ -461,7 +621,9 @@ class MapOfDynamics:
                 direction=direction,
                 back_after=min(back) if back else math.nan,
                 back_latest=max(back) if back else math.nan,
-                back_from=back_from))
+                back_from=back_from,
+                near_s=min(near_s, best * step),
+                last_track=latest.last_track))
             i = j + 1
         return out
 
@@ -579,6 +741,29 @@ class MapOfDynamics:
         leave = along / speed + spot.pause - since
         return Return(max(0.0, leave + max(along - clearance, 0.0) / speed),
                       False, max(0.0, leave), 'pause ahead')
+
+    def leaver_return(self, crossing: Crossing, now: float,
+                      clearance: float) -> Optional[Return]:
+        """
+        Earliest time the person of the crossing's last pass can be back.
+
+        That person was last measured d m from the crossing point. Turning
+        round at once and walking back at the walker's speed, it is within
+        ``clearance`` m of the point after (d - clearance) / speed. The bound
+        grows while the camera sees the person walking away and counts down
+        from the last measurement once it is out of view. It holds for this
+        person only: None if the track of the last pass is not known.
+        """
+        track_id = crossing.last_track
+        seen = None if track_id is None else self._seen.get(track_id)
+        if seen is None:
+            return None
+        stamp, position, speed = seen
+        distance = float(np.hypot(*(position - crossing.position)))
+        speed = max(speed, crossing.speed, MIN_WALK_SPEED)
+        time = stamp - now + max(distance - clearance, 0.0) / speed
+        return Return(max(0.0, time), False, 0.0,
+                      f'track {track_id} left, {distance:.1f} m away')
 
     def _spot_near(self, spots: List[PauseSpot],
                    position: np.ndarray) -> Optional[PauseSpot]:

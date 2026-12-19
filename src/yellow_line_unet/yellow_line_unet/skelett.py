@@ -209,8 +209,14 @@ def aims_at_line(pts, walls, valid, length_px, half_px, start_px=0):
 
 def find_way(lf, bird, min_radius=0.39, close=0.5, lane_len=0.25, exit_len=0.4,
              merge=0.3, max_back=135, edge_px=5, extend=0.8, clear_min=0.2, aim_len=0.6,
-             aim_half=0.15):
+             aim_half=0.15, hidden=None):
     """Draufsicht (bool, True = gelb) -> Weg vom Roboter bis zur ersten Kreuzung.
+
+    hidden: Draufsicht (bool), die verdeckt ist (z.B. hinter einer Person) oder None. Sie
+    zählt wie der Bereich außerhalb des Sichtfelds: nicht frei, aber auch keine Wand. Sonst
+    fehlt dort eine Linie, die freie Fläche läuft durch die Lücke aus der Spur und der Weg
+    mit ihr; als Wand dagegen teilt eine Person mitten auf der Spur diese in zwei Äste
+    (Schein-Kreuzung).
 
     Rückgabe dict:
       'path'  (N, 2) Weg (row, col) vom Roboter nach vorne; endet an der Kreuzung,
@@ -225,13 +231,14 @@ def find_way(lf, bird, min_radius=0.39, close=0.5, lane_len=0.25, exit_len=0.4,
     s = lf.s
     out = {'path': np.zeros((0, 2)), 'node': None, 'exits': [], 'skel': None, 'dt': None,
            'free': None, 'rejected': []}
+    valid = lf.valid if hidden is None else lf.valid & ~hidden    # gesehen
     k = max(3, int(close * s) | 1)
     walls = cv2.morphologyEx(bird.astype(np.uint8), cv2.MORPH_CLOSE,
                              cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))).astype(bool)
     dt = cv2.distanceTransform((~walls).astype(np.uint8), cv2.DIST_L2, 5)
     dt = np.minimum(dt, 10 * s)              # ohne gelbe Pixel liefert OpenCV ~1e38
     out['dt'] = dt
-    free = lf.valid & ~walls
+    free = valid & ~walls
     # Nur die Fläche, in der der Roboter steht (unterste Zeile, möglichst mittig).
     _, lab = cv2.connectedComponents(free.astype(np.uint8), connectivity=4)
     bottom = np.flatnonzero(free[-1])
@@ -241,9 +248,9 @@ def find_way(lf, bird, min_radius=0.39, close=0.5, lane_len=0.25, exit_len=0.4,
     free = lab == lab[-1, c0]
     out['free'] = free
 
-    skel = skeleton_in_view(free, lf.valid, int(extend * s))
-    # Abstand zum nicht sichtbaren Bereich (inkl. Bildrand)
-    seen = np.pad(lf.valid.astype(np.uint8), 1)
+    skel = skeleton_in_view(free, valid, int(extend * s))
+    # Abstand zum nicht sichtbaren Bereich (inkl. Bildrand und verdeckter Fläche)
+    seen = np.pad(valid.astype(np.uint8), 1)
     d_unseen = cv2.distanceTransform(seen, cv2.DIST_L2, 3)[1:-1, 1:-1]
     # Stummel entfernen: Kanten mit freiem Ende, die weder ein echtes Spurstück haben
     # (has_lane) noch aus dem Sichtbereich hinausführen (Ende am Sichtrand).
@@ -291,7 +298,7 @@ def find_way(lf, bird, min_radius=0.39, close=0.5, lane_len=0.25, exit_len=0.4,
             if np.degrees(np.arccos(np.clip(_dir(pts, 0.5 * s) @ arrive, -1, 1))) > max_back:
                 continue                                    # zeigt nach hinten
             if clear_until(pts, dt, clear_min * s) < len(pts) or \
-                    aims_at_line(pts, walls, lf.valid, aim_len * s, aim_half * s):
+                    aims_at_line(pts, walls, valid, aim_len * s, aim_half * s):
                 out['rejected'].append(pts)                 # zu nah an / zeigt auf Linie
                 continue
             exits.append((i, pts, f['b'] if f['a'] == node else f['a']))
@@ -312,7 +319,30 @@ def find_way(lf, bird, min_radius=0.39, close=0.5, lane_len=0.25, exit_len=0.4,
         used.add(i)
         path += list(pts[1:])
     path = np.array(path, float)
-    out['path'] = path[:max(1, clear_until(path, dt, clear_min * s))]   # zu nah: abschneiden
+    n = clear_until(path, dt, clear_min * s)                # zu nah: abschneiden
+    if hidden is not None and hidden.any():
+        # Berührt der Kreis um einen Wegpunkt die verdeckte Fläche, ist dort eine Seite der
+        # Spur nicht gesehen: Das Skelett rückt zur Lücke hin (hinter einer Person auf der
+        # Linie fehlt die Linie). Der Weg endet davor, der gespeicherte bleibt. Es zählt nur
+        # Verdecktes, das direkt an die freie Fläche grenzt und dort keine erkannte Linie ist:
+        # Liegt eine Linie dazwischen oder wird sie trotz Box gesehen (Person auf oder hinter
+        # der Linie), ist der Spurrand gesehen. Der Kreis zählt bis 2 * min_radius, auf offener
+        # Fläche wäre er sonst riesig.
+        touch = hidden & ~walls & cv2.dilate(free.astype(np.uint8),
+                                             np.ones((5, 5), np.uint8)).astype(bool)
+        # Kleine Berührstellen (Box streift den Rand einer gesehenen Linie) zählen nicht: Eine
+        # echte Lücke in einer Linie ergibt einen Streifen von mind. ~0.1 m.
+        n_t, lab_t, stats, _ = cv2.connectedComponentsWithStats(touch.astype(np.uint8), 8)
+        small = np.flatnonzero(stats[:, cv2.CC_STAT_AREA] < 0.3 * s)
+        touch &= ~np.isin(lab_t, small[small > 0])
+        if touch.any():
+            d_hidden = cv2.distanceTransform((~touch).astype(np.uint8), cv2.DIST_L2, 3)
+            p = np.clip(np.round(path).astype(int), 0, [lf.bh - 1, lf.bw - 1])
+            radius = np.minimum(dt[p[:, 0], p[:, 1]], 2 * min_radius * s)
+            near = np.flatnonzero(d_hidden[p[:, 0], p[:, 1]] < radius + 2)
+            if len(near):
+                n = min(n, int(near[0]))
+    out['path'] = path[:max(1, n)]
     if len(out['path']) < len(path):
         out['node'], out['exits'] = None, []
     return out

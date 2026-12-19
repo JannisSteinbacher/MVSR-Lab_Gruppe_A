@@ -275,6 +275,24 @@ Sicht nicht, und die Personen in der Halle drehen am Ende ihres Wegs um. Ohne di
 würde der Roboter weiterfahren, sobald die Person das Bild verlassen hat, und bei jedem
 Durchgang ein Stück näher an ihre Linie kriechen.
 
+Ausnahme: Kennt die Map of Dynamics für eine gelernte Querung, wann die Person zurück ist
+(gelernte Rückkehrzeit, Pause), und läuft eine Person außer Sicht auf der Linie durch diese
+Querung von ihr weg (`leaving_crossing`, höchstens 0,75 m neben der Linie), gilt für sie die
+Umkehr-Annahme nicht, weder im Planer noch im Not-Stopp-Korridor. Die Sperre der Querung ab
+der erwarteten Rückkehr deckt das ab. Grund: Vor der Linie sieht die Kamera nur ±0,25 m davon,
+die Person ist gleich nach dem Durchgang außer Sicht. Die Annahme sperrte dann 3 s lang den
+Weg, obwohl die Person laut Karte erst nach 6–8 s zurückkommt. Mitgeschnitten in der
+Simulation: Der Roboter verpasste so das lange Fenster, kroch im kurzen Fenster an die
+Querung heran, die Person lief zweimal 0,6 m vor ihm vorbei, erst im nächsten Takt querte er.
+Im Status steht dann `no turn-around: <Track-IDs>`.
+
+Eine solche Person wird außerdem ab ihrer letzten Messung mit der gelernten Geschwindigkeit
+der Querung entlang der Linie von ihr weg vorhergesagt (`walk_away_state`), nicht mit der
+Schätzung des Trackers. Der sieht sie vor der Linie nur 0,3–0,5 s und schätzt oft nur die
+halbe Geschwindigkeit (mitgeschnitten: 0,71 statt 1,35 m/s). So langsam vorhergesagt, blieb
+sie im Not-Stopp-Korridor 0,4 s länger, als sie wirklich darin war, und der Roboter fuhr so
+viel später los.
+
 **Annäherungs-Hypothese für neue Personen:** Die Geschwindigkeit eines neuen Tracks ist erst
 nach 3–4 Detektionen (~0,5 s) bekannt. Bis dahin sagt der Filter voraus, dass die Person
 stehen bleibt. Kommt sie hinter einer Ecke hervor, ist sie in dieser Zeit schon ~0,7 m weit
@@ -284,6 +302,14 @@ sichtbare Tracks mit unbekannter Geschwindigkeit (`velocity_unknown`: weniger al
 zusätzlich angenommen, dass die Person mit `approach_speed` = 1,35 m/s **geradewegs auf den
 nächsten Punkt des Wegs zuläuft**. Not-Stopp und Planer reagieren so schon bei der ersten
 Detektion. `approach_speed: 0` schaltet die Hypothese ab.
+
+Die Annahme gilt nur in den ersten `unknown_time` = 0,5 s nach der ersten Detektion. In großer
+Entfernung wird die Geschwindigkeit nie genau (σ ≈ 0,8 m/s bei 5,5 m, weil die Position dort
+nach vorne ≈ 1 m streut). Ohne die Zeitgrenze hat eine Person, die 5,5 m vor dem Roboter auf
+ihrer Linie hin und her läuft, ihn blockiert, solange sie im Bild war: Vor einer Kreuzung ist
+der Spurpfad nur 0,9 m lang, die Annahme sperrte ihn ab 3,1 s ganz, und selbst Stehenbleiben
+war „nicht frei“. Nach 0,5 s gilt die Vorhersage aus der gemessenen Geschwindigkeit. Kommt
+jemand wirklich näher, wird die Messung schnell genau (0,3 m bei 3 m).
 
 **Begründung der Zahlen** (aus `person_stop.yaml`):
 
@@ -369,7 +395,34 @@ und in welchem Takt** Personen laufen. Das ist kein neuronales Netz, sondern ein
 - **Querung erkennen:** Ein Wegpunkt ist eine gelernte Querung, wenn Zellen im Umkreis von
   0,3 m mindestens 2-mal **quer** zum Weg (über 45°) passiert wurden. Wer längs der Spur
   läuft, erzeugt keine.
-- **Langsam heran:** höchstens 0,12 m/s, solange die Querung 1,45–0,75 m voraus ist. Die
+- **Haltepunkt:** Gesperrt wird ab dem nächstgelegenen Teil der Laufline: der ersten Zelle,
+  die für sich mindestens 2-mal quer passiert wurde, oder einem gelernten Pausenort in der
+  Querung (z. B. die Ecke, an der der Quadrat-Läufer auf die Spur tritt und abbiegt). Die
+  Front des Roboters hält 0,3 m (`hold_clearance`) Abstand zum Körperrand einer Person dort
+  (Radius 0,25 m, `person_radius`), also 0,55 m vor der Zellmitte. Vorher galt ±0,45 m um
+  die Mitte der Querung; lag hinter der Ecke eine Kurve des Wegs, wurden Ecke und Kurve zu
+  einer Querung zusammengefasst, gemeldet in der Kurve, und der Roboter hielt auf der Ecke,
+  genau auf der Linie des Läufers.
+- **Haltepunkt bleibt stehen** (`CrossingMemory`): Ist der Haltepunkt einer Querung
+  höchstens `slow_distance` (1 m) voraus, werden der nächste Punkt der Laufline und der
+  Querungspunkt im `odom`-System festgehalten. Spätere Meldungen derselben Querung
+  (innerhalb 0,5 m) behalten Takt und Rückkehrzeiten der Karte, aber diese Lage. Ohne
+  das wanderte der Querungspunkt mit den 0,25-m-Zellen um 0,1–0,2 m pro Zyklus. Der
+  wartende Roboter rückte dadurch bei jedem Durchgang ~8 cm näher (mitgeschnitten:
+  9,23 → 9,31 → 9,39 m, am Ende 12 cm statt 0,3 m zum Körperrand). Nach 2 s ohne Meldung
+  wird die Querung vergessen.
+- **Losfahren mit Reserve, dann nicht mehr umentscheiden:** Über eine gelernte Querung
+  fährt der Roboter nur, wenn er `free_margin` (0,5 s) plus Zeitpuffer (0,5 s) vor der
+  erwarteten Rückkehr drüben ist. Ist er losgefahren, gilt die Querung als `committed` und
+  wird nicht mehr gesperrt. Er bleibt also nicht auf halbem Weg auf der Linie des Läufers
+  stehen. Die Entscheidung fällt weg, wenn der Roboter 0,5 s steht (`COMMIT_HOLD`), z. B.
+  weil der Not-Stopp eine gesehene Person meldet. Danach wird neu entschieden. Personen,
+  die die Kamera sieht, decken Tracker und Not-Stopp weiter ab. Warum 0,5 s und nicht
+  mehr: Der Querläufer lässt nach dem Gang zum 5,4-s-Ende ~8 s Lücke, der Roboter braucht
+  vom Haltepunkt 5,2 s plus 0,5 s Puffer. Es bleiben ~0,9 s, und er verlässt den
+  Haltepunkt erst ~1 s nach dem Durchgang. Mit 1 s Reserve verpasste er jede Lücke und
+  wartete jeweils einen ganzen Zyklus (12 s).
+- **Langsam heran:** höchstens 0,12 m/s, solange die Laufline 1,5–0,8 m voraus ist. Die
   Kamera hat so mehr Zeit, einen Läufer zu sehen.
 - **Phantom-Person:** Lief dort kürzlich jemand (innerhalb von 2,5 Abständen, höchstens
   40 s) und sieht die Kamera die Laufline nicht auf beiden Seiten weit genug, wird die
@@ -415,6 +468,25 @@ und in welchem Takt** Personen laufen. Das ist kein neuronales Netz, sondern ein
   Takt gilt wieder. Im Statusbild steht dann z. B. `learned return, back in 5.2 s`. In
   RViz sind die Pausenorte als hellblaue Scheiben mit ihrer Dauer zu sehen
   (`turns back` = Personen kehren dort um).
+- **Freigabe nach dem Vorbeigehen:** Die Karte merkt sich, welcher Track zuletzt durch die
+  Querung ging und wo er zuletzt gemessen wurde. Dreht die Person sofort um, ist sie
+  frühestens nach (Abstand − 0,45 m) / Gehgeschwindigkeit zurück. Liegt das später als
+  Takt oder Rückkehrzeit, gilt diese Schranke. Solange die Kamera die Person weggehen
+  sieht, wächst das freie Fenster. Außer Sicht zählt es ab der letzten Messung herunter.
+  Das hilft vor allem bei einer Person, die nur in eine Richtung vorbeigeht und deren Takt
+  noch nicht gelernt ist: Ohne Schranke würde der Standardtakt (0,7 × 4 s) die Querung
+  schon 2,8 s nach dem Durchgang wieder sperren. Die Schranke gilt nur für diese eine
+  Person. Andere Personen, die die Kamera sieht, deckt der Tracker ab. Im Statusbild steht
+  dann z. B. `track 5 left, 3.2 m away, back in 2.8 s`.
+- **Diagnose im Log:** Ändert sich bei einer gelernten Querung voraus der Zustand oder die
+  Quelle der Vorhersage, schreibt der Knoten eine Zeile, z. B.
+  `learned crossings: s=1.20 m: blocked from 1.4 s (default rhythm 4.0 s, in 1.4 s)`.
+  Zustände: `blocked`, `free` (Roboter ist vor dem nächsten Durchgang drüben),
+  `in view` (Kamera sieht die Zugänge), `idle` (niemand ist kürzlich gequert), `on it`
+  (Roboter steht schon auf der Querung), `committed` (Roboter fährt hinüber, siehe
+  oben). Findet der Planer kein freies Profil, nennt er,
+  was selbst den Stillstand trifft, z. B.
+  `no free profile, braking: track 3 (approaching) at 0.4 s`.
 - **Startgeschwindigkeit:** Neue Tracks starten mit der typischen Geschwindigkeit ihrer
   Zelle statt mit 0 (ab 2 Durchgängen, mindestens 60 % in eine Richtung).
 - **Jede Fahrt beginnt mit einer leeren Karte** und lernt von vorn. Das ist der
@@ -654,6 +726,8 @@ Verzögerung, Kamerageometrie). Hier die Übersicht.
 | | `default_interval`, `interval_factor` | 4.0 s, 0.7 |
 | | `recent_factor`, `max_recent` | 2.5, 40 s |
 | | `slow_distance`, `slow_speed` | 1.0 m, 0.12 m/s |
+| | `person_radius`, `hold_clearance` | 0.25 m, 0.3 m |
+| | `free_margin` | 0.5 s |
 | | `prior_passes`, `prior_share`, `prior_sigma` | 2, 0.6, 0.6 m/s |
 | | `pause_speed`, `pause_radius` | 0.4 m/s, 0.5 m |
 | | `pause_min`, `max_pause` | 1.0 s, 30 s |
@@ -664,7 +738,7 @@ Verzögerung, Kamerageometrie). Hier die Übersicht.
 | | `gate` | 9.21 (Chi² 99 %, 2 FG) |
 | | `confirm_hits`, `max_misses` | 3, 3 |
 | | `coast_time` | 3.0 s |
-| | `approach_speed`, `unknown_hits`, `unknown_speed_sigma` | 1.35 m/s, 4, 0.7 m/s |
+| | `approach_speed`, `unknown_hits`, `unknown_speed_sigma`, `unknown_time` | 1.35 m/s, 4, 0.7 m/s, 0.5 s |
 | `stairs` | `wait_distance` | 0.5 m |
 | | `robot_front` | 0.038 m |
 | | `crossing_range` | 3.0 m |
@@ -741,9 +815,9 @@ cd dl_autonomous_driving && python3 -m pytest test
 | Datei | Prüft |
 |---|---|
 | `test_ground_projection.py` | Lochkamera-Geometrie, seitlicher Versatz, Horizont, Neigung hin und zurück, ungültige Parameter |
-| `test_person_stop.py` | Pose-Umrechnung, Odometrie-Interpolation, Tracker (Geschwindigkeit, zwei Personen, Fehldetektion, Löschen, Weiter-Vorhersagen), Kameramodell, Korridor (Kurve, Konflikt, weggehende/stehende Person, Person außer Sicht, Umkehr), Stop-Logik (Start, frei, Hysterese, Ausfallsicherung) |
+| `test_person_stop.py` | Pose-Umrechnung, Odometrie-Interpolation, Tracker (Geschwindigkeit, zwei Personen, Fehldetektion, Löschen, Weiter-Vorhersagen), Kameramodell, Korridor (Kurve, Konflikt, weggehende/stehende Person, Person außer Sicht, Umkehr, weggehende Person außer Sicht mit gelernter Geschwindigkeit), Stop-Logik (Start, frei, Hysterese, Ausfallsicherung) |
 | `test_stairs.py` | Treppenseite, Zonen, Zustand an/aus, Seitenwechsel, Querungspunkt, Warten/Passieren, Person schon an der Treppe, erneutes Warten, Aufgeben nach `max_wait`, Umkehr-Hypothese abschaltbar |
-| `test_st_planner.py` | Weg zuschneiden, Personen hinter dem Roboter, Zeitpuffer; Planer: frei beschleunigen, vor stehender Person halten, späte ferne Querung, nahe Querung abwarten, vorher durchfahren, Vorlassen merken und aufheben, Gegenverkehr bremsen; Karte: Querung und Takt lernen, Längsverkehr ist keine Querung, Vergessen, erwarteter Durchgang, Startgeschwindigkeit, Speichern/Laden, wechselnder Takt, Prüfpunkte der Laufline; Planer: Fahrzeit mit Beschleunigung, Querung mit Sperre hinter dem Horizont wird nicht befahren; Pausen und Rückkehr: Ort und Dauer lernen, Pausen ohne gesehene Ankunft und bloßes Abbremsen zählen nicht, Rückkehrzeit je Richtung nur aus Durchgängen, Rückkehrzeit aus der Zelle am Weg, Pausenort voraus, gesehene stehende Person, verspätete Rückkehr fällt auf den Takt zurück, Speichern/Laden |
+| `test_st_planner.py` | Weg zuschneiden, Personen hinter dem Roboter, Zeitpuffer; Planer: frei beschleunigen, vor stehender Person halten, späte ferne Querung, nahe Querung abwarten, vorher durchfahren, Vorlassen merken und aufheben, Gegenverkehr bremsen; Karte: Querung und Takt lernen, Längsverkehr ist keine Querung, Vergessen, erwarteter Durchgang, Startgeschwindigkeit, Speichern/Laden, wechselnder Takt, Prüfpunkte der Laufline, Haltepunkt 0,3 m vor der nächsten Laufline, Querung nah voraus bleibt am Platz, ferne folgt der Karte, Vergessen nach 2 s, zwei Querungen getrennt gehalten; Planer: Fahrzeit mit Beschleunigung, Querung mit Sperre hinter dem Horizont wird nicht befahren; Pausen und Rückkehr: Ort und Dauer lernen, Pausen ohne gesehene Ankunft und bloßes Abbremsen zählen nicht, Rückkehrzeit je Richtung nur aus Durchgängen, Rückkehrzeit aus der Zelle am Weg, Pausenort voraus, gesehene stehende Person, verspätete Rückkehr fällt auf den Takt zurück, Speichern/Laden |
 | `test_flake8.py`, `test_pep257.py` | Codestil |
 
 ## 12. Grenzen

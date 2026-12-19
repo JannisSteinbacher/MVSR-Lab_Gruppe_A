@@ -30,7 +30,17 @@ them, and new tracks start with the typical velocity of their cell. The map
 also learns how long persons stay away from a crossing (return time per
 direction) and where and how long they pause; the crossing is blocked from
 the person's expected return on, so the robot crosses while the person is
-away.
+away. A person out of view who walks away from such a crossing gets no
+turn-around hypothesis (planner and hard stop): the map says when it is back.
+It is predicted with the walker's learned speed, not with the tracker's
+estimate from the few images in which it crossed the view.
+
+Learned crossings close ahead are fixed in place (CrossingMemory), so the
+hold point does not move with the map's cells. The robot starts across a
+learned crossing only if it is across ``mod.free_margin`` s (plus the
+planner's time buffer) before the person's expected return; once it has
+started, it keeps going (the decision is "committed") unless it is held for
+COMMIT_HOLD s, e.g. by a person the camera sees.
 
 Special case at the stairs (stairs_crossing.py): hold in front of the point
 where the walker crosses the lane until the person_at_stairs node reports
@@ -64,15 +74,19 @@ import dataclasses
 import math
 import os
 import time
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from cv_bridge import CvBridge
 from dl_autonomous_driving.camera_model import CameraModel
 from dl_autonomous_driving.corridor import (centre_line, check_tracks,
-                                            CorridorConfig, TrackView)
-from dl_autonomous_driving.map_of_dynamics import (Crossing, MapOfDynamics,
-                                                   MAX_REACH, MIN_WALK_SPEED,
-                                                   MoDConfig, TURN_SHARE)
+                                            CorridorConfig, TrackView,
+                                            walk_away_state)
+from dl_autonomous_driving.map_of_dynamics import (Crossing,
+                                                   CrossingMemory,
+                                                   leaving_crossing,
+                                                   MapOfDynamics, MAX_REACH,
+                                                   MIN_WALK_SPEED, MoDConfig,
+                                                   TURN_SHARE)
 from dl_autonomous_driving.odometry import (OdometryBuffer, Pose2D,
                                             yaw_from_quaternion)
 from dl_autonomous_driving.person_tracker import (approach_positions,
@@ -116,6 +130,21 @@ MOD_DISPLAY_PERIOD_S = 2.0
 # Learned crossings: no slow-down within this distance (m) of the crossing
 # zone.
 APPROACH_ZONE = 0.3
+# Learned crossings: the robot counts as on the crossing (block dropped, it
+# drives off) only this far (m) inside the crossing zone. The crossing point
+# comes from the 0.25 m cells of the map and moves by up to ~0.1 m from cycle
+# to cycle; the robot waits stop_gap (0.05 m) before the zone, so without
+# this a small move made it drop the block and drive towards the returning
+# person.
+ON_CROSSING = 0.15
+# A person out of view counts as walking away from a learned crossing whose
+# return time is known if it is at most this far (m) beside the walker's line
+# through the crossing: half width 0.45 m + largest margin 0.3 m, as for the
+# blocked cells.
+LINE_TOLERANCE = 0.75
+# Learned crossings: a decision to drive across is dropped once the robot
+# has been held this long (s), e.g. by a person the camera sees.
+COMMIT_HOLD = 0.5
 
 
 def stamp_to_seconds(stamp) -> float:
@@ -151,8 +180,10 @@ class PersonStopNode(Node):
                                                           'st'))
         self._path_timeout = param('path_timeout')
         self._mod: Optional[MapOfDynamics] = None
+        self._memory: Optional[CrossingMemory] = None
         if param('mod.enabled'):
             self._mod = MapOfDynamics(self._declare_config(MoDConfig, 'mod'))
+            self._memory = CrossingMemory(self._mod.config.slow_distance)
         self._mod_file = os.path.expanduser(param('mod.file'))
         self._mod_save_period = param('mod.save_period')
         self._mod_load = param('mod.load_on_start')
@@ -164,7 +195,22 @@ class PersonStopNode(Node):
         self._plan: Optional[Plan] = None
         self._learned_cells: Optional[np.ndarray] = None
         self._crossings: List[Crossing] = []
+        # Learned crossings whose return the map predicts: (point, direction
+        # of the last pass, walker's speed), odom frame; and the tracks out of
+        # view walking away from them, with the velocity to predict them with
+        # (no turn-around hypothesis for these).
+        self._covered: List[Tuple[np.ndarray, np.ndarray, float]] = []
+        self._leaving: Dict[int, np.ndarray] = {}
+        self._no_turn: Set[int] = set()
+        # Since when the robot is held (None: driving), for COMMIT_HOLD.
+        self._held_since: Optional[float] = None
         self._pause_note = ''
+        # Diagnosis: what each learned crossing ahead does this cycle, as
+        # (state, source, text); logged when states or sources change. And
+        # what keeps the planner from stopping, logged when it changes.
+        self._decisions: List[Tuple[str, str, str]] = []
+        self._decision_key: Tuple[Tuple[str, str], ...] = ()
+        self._blocker_key: Tuple[str, ...] = ()
         self._v_out = 0.0
         self._graph_shown = -math.inf
         self.last_tick = math.nan
@@ -325,6 +371,23 @@ class PersonStopNode(Node):
         self._step_mod_storage(now)
         hold = self._step_stairs(now)
         path = self._planning_path(now)
+        # Learned crossings first: they decide which persons out of view need
+        # no turn-around hypothesis (hard stop and planner).
+        pose = self._odometry.latest()
+        learned, cap = [], math.inf
+        self._crossings, self._learned_cells, self._covered = [], None, []
+        self._pause_note = ''
+        self._decisions = []
+        if path is not None and pose is not None:
+            learned, cap = self._learned(pose, now, path,
+                                         self._lane_command(now)[0])
+        self._log_decisions()
+        self._leaving = {}
+        for track in self._tracker.tracks:
+            velocity = self._walk_away_velocity(track, now)
+            if velocity is not None:
+                self._leaving[track.id] = velocity
+        self._no_turn = set(self._leaving)
         # Hard stop: the short corridor along the planned path.
         conflict = self._find_conflict(
             now, None if path is None else
@@ -335,7 +398,11 @@ class PersonStopNode(Node):
             # No release delay after this hold: the time window until the
             # person leaves the stairs again is short.
             stopped, self._reason = True, hold
-        stopped = self._drive_st(now, path, stopped)
+        stopped = self._drive_st(now, path, stopped, learned, cap)
+        if not stopped:
+            self._held_since = None
+        elif self._held_since is None:
+            self._held_since = now
         if stopped != self._stopped:
             self.get_logger().info(
                 f'{"STOP" if stopped else "DRIVE"}: {self._reason}')
@@ -385,8 +452,17 @@ class PersonStopNode(Node):
                 means.append(state[:2])
                 sigmas.append(math.sqrt(float(
                     np.linalg.eigvalsh(covariance[:2, :2])[-1])))
+            if track.id in self._leaving:
+                # Walks away from a learned crossing at the walker's speed.
+                now_state, _ = self._tracker.predict(track, now)
+                now_state = walk_away_state(now_state,
+                                            self._leaving[track.id],
+                                            now - track.last_seen)
+                means = list(now_state[:2]
+                             + np.outer(times, now_state[2:]))
             hypotheses = [(CV, np.array(means))]
-            if self._stairs.turn_around and not track.visible:
+            if (self._stairs.turn_around and not track.visible
+                    and track.id not in self._no_turn):
                 # Out of view: the person may have turned around just now.
                 now_state, _ = self._tracker.predict(track, now)
                 hypotheses.append(
@@ -410,28 +486,47 @@ class PersonStopNode(Node):
     def _learned(self, pose: Pose2D, now: float, path: np.ndarray,
                  linear: float) -> Tuple[List[Occupancy], float]:
         """Occupancy of learned crossings the camera cannot see; speed cap."""
-        self._crossings, self._learned_cells = [], None
-        self._pause_note = ''
         mod = self._mod
         if mod is None:
             return [], math.inf
         config = self._planner.config
         world = np.array([pose.to_world(x, y) for x, y in path])
-        self._crossings = mod.crossings(world, config.path_step, now)
+
+        def hold_start(crossing: Crossing) -> float:
+            # Blocked from where the robot front keeps hold_clearance to the
+            # body edge of a person on the nearest part of the walker's line
+            # (the planner stops stop_gap before the first blocked cell).
+            return crossing.hold_start(mod.config.person_radius,
+                                       mod.config.hold_clearance,
+                                       config.stop_gap)
+
+        # Crossings close ahead keep their place (see CrossingMemory).
+        found = self._memory.stabilize(
+            mod.crossings(world, config.path_step, now), world,
+            config.path_step, now, hold_start)
+        self._crossings = [crossing for crossing, _ in found]
         s = np.arange(len(path)) * config.path_step
         cap = math.inf
         out = []
         tangent = np.gradient(world, axis=0)
-        for crossing in self._crossings:
-            edge = crossing.s - config.half_width
+        held_long = (self._held_since is not None
+                     and now - self._held_since >= COMMIT_HOLD)
+        for crossing, held in found:
+            if (held is not None and held_long
+                    and not math.isnan(held.committed)):
+                # Held while crossing (e.g. a person in view): decide anew.
+                held.committed = math.nan
+            edge = hold_start(crossing)
             # Approach slowly (more time to watch the crossing), but not on
             # the last metres: a free gap is crossed at full speed.
             if APPROACH_ZONE < edge <= mod.config.slow_distance:
                 cap = min(cap, mod.config.slow_speed)
-            if edge <= config.robot_front:
+            where = f's={crossing.s:.2f} m'
+            if edge <= config.robot_front - ON_CROSSING:
                 # Already on the crossing: getting off it is the best the
                 # robot can do; real persons are covered by the tracker and
                 # the hard stop.
+                self._decide('on it', '', f'{where}: robot on it, drives off')
                 continue
             direction = tangent[crossing.index]
             # Rhythm: when somebody may pass next (None: nobody walked there
@@ -441,9 +536,28 @@ class PersonStopNode(Node):
             back = mod.expected_return(crossing, direction, now,
                                        config.half_width)
             if back is not None and (back.seen or start is not None):
-                start = back.time
+                start, kind, source = back.time, back.reason, back.reason
+                if crossing.direction is not None:
+                    # The map knows when the person is back: no turn-around
+                    # hypothesis needed for a person walking away from here.
+                    self._covered.append((crossing.position,
+                                          crossing.direction,
+                                          crossing.speed))
             elif start is None:
+                self._decide('idle', '', f'{where}: no walker recently')
                 continue
+            elif math.isnan(crossing.interval):
+                kind = 'default rhythm'
+                source = f'default rhythm {mod.config.default_interval:.1f} s'
+            else:
+                kind, source = 'rhythm', f'rhythm {crossing.interval:.1f} s'
+            if back is None or not back.seen:
+                # The person of the last pass, seen walking away, cannot be
+                # back before it has walked the distance back: keeps the
+                # crossing free after a pass even if the rhythm says soon.
+                left = mod.leaver_return(crossing, now, config.half_width)
+                if left is not None and left.time > start:
+                    start, kind, source = left.time, 'leaver', left.reason
             # A person seen standing is blocked from the end of the pause on
             # even if the camera sees the line: the tracker cannot predict
             # when the person starts walking. Otherwise: could a walker reach
@@ -459,28 +573,88 @@ class PersonStopNode(Node):
             if (back is None or not back.seen) and camera is not None and all(
                     camera.is_visible(point, pose) for point in
                     mod.approach_points(crossing, normal, reach)):
-                continue  # the tracker will see anybody coming
-            if back is not None and not self._pause_note:
-                self._pause_note = f'{back.reason}, back in {back.time:.1f} s'
+                # The tracker will see anybody coming.
+                self._decide('in view', kind,
+                             f'{where}: approach in view ({source}, '
+                             f'next in {start:.1f} s)')
+                continue
+            if 'rhythm' not in kind and not self._pause_note:
+                self._pause_note = f'{source}, back in {start:.1f} s'
 
+            if held is not None and not math.isnan(held.committed):
+                # Decided to drive across: no change of mind half-way (the
+                # robot would stop on the walker's line). Persons the camera
+                # sees are covered by the tracker and the hard stop.
+                self._decide('committed', kind,
+                             f'{where}: driving across, decided '
+                             f'{now - held.committed:.1f} s ago ({source}, '
+                             f'in {start:.1f} s)')
+                continue
             # Also blocks beyond the horizon: can the robot be across at full
-            # speed before them?
+            # speed, with free_margin to spare, before them?
             first = self._planner.block_start_step(
                 start, self._planner.time_to_reach(
                     crossing.s + config.half_width + config.robot_rear,
-                    self._v_out, linear))
+                    self._v_out, linear) + mod.config.free_margin)
             if first is None:
+                if held is not None and not self._stopped:
+                    # The robot drives: it is on its way across.
+                    held.committed = now
+                self._decide('free', kind,
+                             f'{where}: free, across before the next pass '
+                             f'({source}, in {start:.1f} s)')
                 continue
+            self._decide('blocked', kind,
+                         f'{where}: blocked from '
+                         f'{first * config.time_step:.1f} s ({source}, '
+                         f'in {start:.1f} s)')
             cells = np.zeros((self._planner.steps + 1, len(path)), bool)
-            cells[first:, np.abs(s - crossing.s) <= config.half_width] = True
-            out.append(Occupancy('learned crossing', LEARNED, None, cells))
+            cells[first:, (s >= edge - 1e-9)
+                  & (s <= crossing.s + config.half_width)] = True
+            out.append(Occupancy(f'learned crossing at {where} ({source})',
+                                 LEARNED, None, cells))
         if out:
             self._learned_cells = np.logical_or.reduce(
                 [o.blocked for o in out])
         return out, cap
 
+    def _decide(self, state: str, kind: str, text: str) -> None:
+        """Note what a learned crossing does this cycle (diagnosis)."""
+        self._decisions.append((state, kind, text))
+
+    def _log_decisions(self) -> None:
+        """Log the learned crossings ahead when a state or source changes."""
+        key = tuple((state, kind) for state, kind, _ in self._decisions)
+        if key == self._decision_key:
+            return
+        self._decision_key = key
+        self.get_logger().info(
+            'learned crossings: ' + ('; '.join(
+                text for _, _, text in self._decisions) or 'none ahead'))
+
+    def _walk_away_velocity(self, track, now: float) -> Optional[np.ndarray]:
+        """
+        Velocity of a track out of view walking away from a covered crossing.
+
+        Along the walker's line, away from the crossing, at the walker's
+        learned speed (or faster if the tracker says so). None if the track
+        is visible or not walking away from a crossing whose return is known.
+        """
+        if track.visible or not self._covered:
+            return None
+        state, _ = self._tracker.predict(track, now)
+        for point, direction, speed in self._covered:
+            if leaving_crossing(state[:2], state[2:], point, direction,
+                                LINE_TOLERANCE):
+                away = direction if float(np.dot(state[:2] - point,
+                                                 direction)) >= 0.0 \
+                    else -direction
+                return away * max(float(np.hypot(*state[2:])), speed)
+        return None
+
     def _drive_st(self, now: float, path: Optional[np.ndarray],
-                  stopped: bool) -> bool:
+                  stopped: bool, learned: List[Occupancy],
+                  cap: float) -> bool:
         """Plan and send the command; returns whether the robot is held."""
         linear, angular = self._lane_command(now)
         pose = self._odometry.latest()
@@ -489,10 +663,11 @@ class PersonStopNode(Node):
             self._send(0.0, 0.0)
             return True
         occupancies = self._occupancies(pose, now, path)
-        learned, cap = self._learned(pose, now, path, linear)
         self._plan = self._planner.plan(path, occupancies + learned,
                                         self._v_out, min(linear, cap))
         self._path = path
+        # Only while the planner is in control (not hard-stopped/turning).
+        blockers: Tuple[str, ...] = ()
         if stopped:
             self._send(0.0, 0.0)
             held = True
@@ -513,9 +688,20 @@ class PersonStopNode(Node):
                 self._reason += ' | learned crossing ahead'
             if self._pause_note:
                 self._reason += ' | ' + self._pause_note
+            if self._no_turn:
+                self._reason += ' | no turn-around: ' + ', '.join(
+                    str(i) for i in sorted(self._no_turn))
             # "Stopped" for ~/stop and the status label: the lane follower
             # wants to drive, the planner holds the robot.
             held = speed < 0.01
+            blockers = tuple(label for label, _ in self._plan.blockers)
+        if blockers != self._blocker_key:
+            if blockers:
+                self.get_logger().info(
+                    'planner: no free profile, even standing still hits '
+                    + ', '.join(f'{label} at {t:.1f} s'
+                                for label, t in self._plan.blockers))
+            self._blocker_key = blockers
         self._publish_st_graph(now)
         return held
 
@@ -677,7 +863,8 @@ class PersonStopNode(Node):
             path = centre_line(linear, angular, corridor.length)
         self._path = path
         self._views = check_tracks(self._tracker, pose, now, path, corridor,
-                                   self._stairs.turn_around)
+                                   self._stairs.turn_around, self._no_turn,
+                                   self._leaving)
         conflicts = [v for v in self._views if v.conflict_time is not None]
         if not conflicts:
             return None
