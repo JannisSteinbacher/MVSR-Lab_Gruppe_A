@@ -27,7 +27,10 @@ New tracks: the velocity is known only after a few detections. Until then
 hypothesis: the person walks straight towards the robot's path at
 ``approach_speed`` (``approach_positions``). Without it, a person stepping
 out from behind a corner is predicted to stand still until the velocity is
-estimated, and by then is already on the path.
+estimated, and by then is already on the path. The hypothesis applies only
+within ``unknown_time`` of the first detection: far away the position noise
+keeps the velocity uncertain for good, and a person walking across far
+ahead would block the path all the time.
 """
 
 from dataclasses import dataclass
@@ -54,6 +57,7 @@ class TrackerConfig:
     approach_speed: float = 1.35
     unknown_hits: int = 4
     unknown_speed_sigma: float = 0.7
+    unknown_time: float = 0.5
 
 
 @dataclass(frozen=True)
@@ -111,6 +115,7 @@ class Track:
         self.covariance[:2, :2] = measurement.covariance
         self.covariance[2:, 2:] = np.eye(2) * initial_speed_sigma ** 2
         self.stamp = stamp
+        self.born = stamp
         self.last_seen = stamp
         self.hits = 1
         self.misses = 0
@@ -142,8 +147,16 @@ class PersonTracker:
         return track.hits >= self.config.confirm_hits
 
     def velocity_unknown(self, track: Track) -> bool:
-        """Visible track whose velocity is not yet estimated reliably."""
-        if self.config.approach_speed <= 0.0 or not track.visible:
+        """
+        Tell whether a new, visible track's velocity is still unreliable.
+
+        Only within ``unknown_time`` s of the first detection. A person 5.5 m
+        away keeps a velocity std. dev. of ~0.8 m/s (position noise ~1 m
+        forward); without the time limit the planner would assume for as
+        long as that person is in view that it walks towards the path.
+        """
+        if (self.config.approach_speed <= 0.0 or not track.visible
+                or track.stamp - track.born >= self.config.unknown_time):
             return False
         if track.hits < self.config.unknown_hits:
             return True

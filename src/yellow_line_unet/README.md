@@ -268,7 +268,8 @@ Distanztransformation `dt`.
    Lücken in den Linien werden geschlossen → `walls`.
 2. `dt` = Abstand jedes Pixels zur nächsten Wand in Pixeln (= Kreisradius), auf 10 m
    begrenzt.
-3. `free` = sichtbar (`valid`) und keine Wand.
+3. `free` = sichtbar (`valid`) und keine Wand. Was eine erkannte Person verdeckt
+   (`hidden`, siehe „Verdeckung durch Personen“ in 6.3), zählt nicht als sichtbar.
 4. Nur das zusammenhängende Gebiet behalten, in dem der Roboter steht: das Gebiet des
    freien Pixels in der untersten Zeile, das der Bildmitte am nächsten liegt. Die
    **4er-Nachbarschaft** verhindert, dass die Fläche schräg durch eine dünne Linie
@@ -446,12 +447,67 @@ aus der Simulation.
 wenn er **mindestens so weit reicht** (Toleranz 0,2 m). So bleibt zum Beispiel eine Kurve
 gespeichert, die seitlich aus dem Bild läuft.
 
-**Plausibilität** (`deviation`): Weicht der neue Weg auf den ersten 1,2 m ab dem Roboter
-(`dev_check_len`) mehr als 0,25 m (`max_dev`) vom gespeicherten ab, wird er verworfen
-(Warnung im Log, im Debug-Bild rot, Text „Weg verworfen“). Grund: Verdeckt ein Mensch ein
-Stück einer gelben Linie, führt das Skelett durch die Lücke aus der Spur. Geprüft wird nur,
-soweit der gespeicherte Weg noch reicht (minus 0,3 m). Ist er fast abgefahren, wird jeder
-neue Weg übernommen, so bleibt der Roboter nie auf einem alten Weg hängen.
+**Verdeckung durch Personen** (`occlusion`): Verdeckt ein Mensch ein Stück einer gelben
+Linie, fehlt es in der Maske. Die freie Fläche liefe durch die Lücke aus der Spur, und der
+Weg mit ihr. Deshalb werden die Boxen von `/person_detector/detections` aus dem Kamerabild
+in die Draufsicht projiziert (im Debug-Bild blau getönt, Text „Person verdeckt“). Sie gelten
+bis `occl_hold` = 0,5 s nach der letzten Erkennung. Eine Person weit weg verdeckt nur Boden
+hinter sich, also außerhalb der Draufsicht.
+
+- `find_way` behandelt die verdeckte Fläche als **nicht gesehen**, wie den Bereich außerhalb
+  des Bildes: nicht frei, aber auch keine Wand. Ist er dadurch kürzer als der gespeicherte,
+  bleibt der gespeicherte Weg (siehe oben).
+- **Weg endet vor der Lücke:** Steht die Person auf einer Linie, fehlt dahinter ein Stück
+  Spurrand. Das Skelett rückt dann zur verdeckten Fläche hin, der Weg lief 0,2–0,3 m
+  Richtung Linie (nachgestellt mit einer Person auf der linken Linie 1,5–2 m voraus). Deshalb
+  endet der Weg dort, wo der Kreis um einen Wegpunkt (Radius bis 2 × `min_radius`)
+  verdeckte Fläche berührt, die direkt an die freie Fläche grenzt und keine erkannte Linie
+  ist. Kleine Berührstellen (< 0,3 m Randlänge, Box streift eine gesehene Linie) zählen
+  nicht. Auf den 744 Bildern mit Person: Alle 29 Wege, die sich hinter einer Person um mehr
+  als 0,15 m verbogen hätten, werden abgeschnitten.
+- Als Wand wäre sie falsch: Eine Person mitten auf der Spur teilt sie dann in zwei Äste, das
+  sieht aus wie eine Kreuzung, und der Roboter wählt zufällig einen davon.
+- `find_wall` vermutet keine Wand, wenn hinter den Linienenden etwas verdeckt ist: Dort
+  enden die Linien nur scheinbar.
+
+Geprüft offline auf den 744 aufgezeichneten Kamerabildern mit Person (`rosbag2_*`,
+`rosbag_stiege_*`, U-Net und YOLO wie im Betrieb): Der Weg durch die Lücke einer verdeckten
+Linie verschwindet; Schein-Kreuzungen gibt es 0 (als Wand: 5).
+
+**Liniengedächtnis** (`LinienGedaechtnis`, `line_hold` = 4 s): Wird die Person nicht
+erkannt (keine Box, z.B. halb am Bildrand), hilft die Verdeckung nicht, und der Weg lief
+nachgestellt bis 1,3 m durch die Lücke aus der Spur. Linien verschwinden aber nicht von
+einem Bild zum nächsten: Die Linienbilder der letzten 4 s (höchstens eines je 0,1 s) werden
+per Odometrie in die aktuelle Draufsicht gelegt, und Linienstücke, die jetzt fehlen, werden
+ergänzt (im Debug-Bild orange, Text „Linie ergaenzt“). Nur dort, wo im aktuellen Bild auf
+0,15 m keine Linie ist, damit ein leicht versetztes altes Bild die echte Linie nicht
+verbreitert. Alte Bilder, die um mehr als 0,2 rad gedreht aufgenommen wurden, zählen nicht
+(beim Anfahren einer Drehung hinkt die Odometrie dem Bild hinterher, das ergab sonst
+Geisterlinien). Grenzen: Gemerkt werden nur wirklich gesehene Linien. Steht eine Person
+länger als 4 s unerkannt auf der Linie, ist die Lücke wieder offen, und was hinter ihr nie
+zu sehen war, kann das Gedächtnis nicht füllen. `line_hold: 0` schaltet es ab.
+
+**Gespeicherten Weg kürzen** (`trim_path`, `line_clear` = 0,1 m): Bei jedem Bild in FOLGEN
+und beim Anfahren einer Wand wird der gespeicherte Weg mit den jetzt sichtbaren Linien
+verglichen. Kommt er einer Linie näher als 0,1 m, wird er davor abgeschnitten (Warnung im
+Log, im Debug-Bild rot, Text „Weg gekuerzt“). Vorher blieb ein einmal falsch gespeicherter
+Weg (z.B. durch die Lücke hinter einer Person) bestehen: Der richtige neue Weg war kürzer
+und galt deshalb nicht, und der Roboter fuhr den falschen aus der Spur. `find_way` selbst
+hält 0,2 m (`clear_min`) Abstand, ein richtiger Weg wird also nicht gekürzt.
+
+**Plausibilität** (`deviation`), zusätzlich und **nur solange eine erkannte Person einen
+Teil der Draufsicht verdeckt** (falls ihre Box die Lücke nicht ganz abdeckt): Weicht der
+neue Weg auf den ersten 1,2 m ab dem Roboter (`dev_check_len`) mehr als 0,25 m (`max_dev`)
+vom gespeicherten ab, wird er verworfen (Warnung im Log, im Debug-Bild rot, Text „Weg
+verworfen“).
+
+- Ohne verdeckende Person ersetzt jeder neue Weg den alten (wie oben). Vorher galt der Check
+  immer, dann hielt er auch einen falschen oder in der Ferne ungenau gemessenen Weg fest:
+  Richtige neue Wege wurden verworfen, der Roboter fuhr den falschen bis zum Ende und blieb
+  stehen.
+- Geprüft wird nur, soweit der gespeicherte Weg noch reicht (minus 0,3 m). Ist er fast
+  abgefahren, wird jeder neue Weg übernommen.
+- Ohne Personenerkennung (nur `spur_folgen.launch.py`) ist der Check nie aktiv.
 
 **Pure Pursuit** (`follow_path`, 20 Hz):
 
@@ -511,7 +567,8 @@ voraus liegt. Neue Ausgänge kommen nicht dazu.
    lang sein.
 2. Wand vermutet, wenn beide Linien **auf gleicher Höhe enden** (< 0,3 m Versatz,
    `wall_tol`) und dahinter auf 2 m (`wall_look`) **keine Linie** zu sehen ist. Dafür
-   müssen mindestens 0,4 m dahinter sichtbar sein, und zwar zu mindestens 80 %.
+   müssen mindestens 0,4 m dahinter sichtbar sein, und zwar zu mindestens 80 %, und nichts
+   davon darf von einer Person verdeckt sein.
 
 Bei Kreuzungen und Kurven kommt hinter den Enden wieder eine Linie, deshalb lösen sie das
 nicht aus.
@@ -614,6 +671,10 @@ Beschreibung aufgeführt. Wird dort ein Standardwert geändert, gilt der Wert au
 | `lost_timeout` | 0.7 s | so lange ohne Maske → anhalten |
 | `max_dev` | 0.25 m | neuer Weg weicht mehr vom gespeicherten ab → verwerfen |
 | `dev_check_len` | 1.2 m | Abweichung auf so vielen Metern ab dem Roboter prüfen |
+| `occl_hold` | 0.5 s | Box einer Person so lange (nach der letzten Erkennung) als verdeckt behandeln |
+| `line_hold` | 4.0 s | Linien so lange merken und Lücken damit füllen (Person nicht erkannt); 0 = aus |
+| `line_clear` | 0.1 m | gespeicherter Weg näher an einer sichtbaren Linie → davor kürzen |
+| `detections_topic` | `/person_detector/detections` | Personen-Erkennungen für die Verdeckung |
 
 **spur_folgen: Kreuzung**
 

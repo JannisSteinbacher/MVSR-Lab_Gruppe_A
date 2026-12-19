@@ -3,7 +3,9 @@
 import dataclasses
 import math
 
-from dl_autonomous_driving.map_of_dynamics import MapOfDynamics, MoDConfig
+from dl_autonomous_driving.map_of_dynamics import (Crossing, CrossingMemory,
+                                                   leaving_crossing,
+                                                   MapOfDynamics, MoDConfig)
 from dl_autonomous_driving.person_tracker import (Measurement, PersonTracker,
                                                   TrackerConfig)
 from dl_autonomous_driving.st_planner import (blocked_cells, CV,
@@ -143,6 +145,27 @@ def test_person_walking_towards_robot_brakes():
         positions, np.zeros_like(times), STRAIGHT, CONFIG))
     plan = planner.plan(STRAIGHT, [occupancy], v0=0.2, v_cap=0.22)
     assert plan.speed < 0.2
+
+
+def test_braking_names_what_blocks_standing_still():
+    planner = SpeedPlanner(CONFIG)
+    times = planner.times
+    positions = np.column_stack([1.0 - 1.0 * times, np.zeros_like(times)])
+    towards = Occupancy('track 1', CV, 1, blocked_cells(
+        positions, np.zeros_like(times), STRAIGHT, CONFIG))
+    far = standing(planner, STRAIGHT, 2, (2.8, 0.0))
+    plan = planner.plan(STRAIGHT, [towards, far], v0=0.2, v_cap=0.22)
+    assert plan.reason.startswith('no free profile, braking: track 1 at ')
+    # Only the person walking into the robot, not the one it can stop for.
+    assert [label for label, _ in plan.blockers] == ['track 1']
+    assert 0.0 < plan.blockers[0][1] < 1.0
+
+
+def test_no_blockers_when_a_profile_is_free():
+    planner = SpeedPlanner(CONFIG)
+    plan = planner.plan(STRAIGHT, [standing(planner, STRAIGHT, 1, (2.0, 0.0))],
+                        v0=0.2, v_cap=0.22)
+    assert plan.blockers == []
 
 
 # --- map of dynamics ----------------------------------------------------
@@ -547,3 +570,169 @@ def test_crossing_blocked_beyond_the_horizon_is_not_entered():
     plan = planner.plan(path, [Occupancy('learned', 'learned', None, cells)],
                         0.0, 0.22)
     assert plan.chosen.s[-1] < 0.3 - CONFIG.robot_front + 1e-6
+
+
+def test_leaving_a_crossing_along_the_walkers_line():
+    crossing, direction = (2.0, 0.0), (0.0, 1.0)   # last pass towards +y
+    # Walked on past the crossing: leaving.
+    assert leaving_crossing((2.1, 1.5), (0.0, 1.35), crossing, direction, 0.75)
+    # Turned and coming back: not leaving (its own prediction covers it).
+    assert not leaving_crossing((2.1, 1.5), (0.0, -1.35), crossing,
+                                direction, 0.75)
+    # Beside the line or beyond MAX_REACH: somebody else.
+    assert not leaving_crossing((3.0, 1.5), (0.0, 1.35), crossing, direction,
+                                0.75)
+    assert not leaving_crossing((2.0, 4.5), (0.0, 1.35), crossing, direction,
+                                0.75)
+
+
+def test_hold_point_before_the_nearest_walker_line():
+    """
+    Hold 0.3 m before the body edge of a person on the nearest line.
+
+    Two walker lines 0.5 m apart merge into one crossing, reported at the
+    busier far one (like a corner where the walker steps onto the lane,
+    merged with a curve of the path behind it).
+    """
+    mod = MapOfDynamics(MOD)
+    t = walk_back_and_forth(mod, 1.1, passes=4, track_id=1)
+    t = walk_back_and_forth(mod, 1.6, passes=8, track_id=2, t0=t)
+    path = np.column_stack([np.arange(0.0, 3.01, 0.05), np.zeros(61)])
+    found = mod.crossings(path, CONFIG.path_step, t)
+    assert len(found) == 1
+    assert found[0].s > 1.3
+    # Centre of the cell of the near line (1.0 ... 1.25 m).
+    assert found[0].near_s == pytest.approx(1.1, abs=0.05)
+    start = found[0].hold_start(MOD.person_radius, MOD.hold_clearance,
+                                CONFIG.stop_gap)
+    planner = SpeedPlanner(CONFIG)
+    cells = np.zeros((planner.steps + 1, len(STRAIGHT)), bool)
+    s = np.arange(len(STRAIGHT)) * CONFIG.path_step
+    cells[:, (s >= start - 1e-9) & (s <= found[0].s + 0.45)] = True
+    plan = planner.plan(STRAIGHT, [Occupancy('learned', 'learned', None,
+                                             cells)], 0.0, 0.22)
+    front = plan.chosen.s[-1] + CONFIG.robot_front
+    edge = found[0].near_s - MOD.person_radius
+    assert edge - front == pytest.approx(MOD.hold_clearance, abs=0.05)
+
+
+def walk_once(mod, x, track_id, t0, y0=-2.0, y1=4.0, speed=1.0,
+              dt=1.0 / 7.0):
+    """Walker crossing the line y = 0 at x once, from y0 to y1 (+y)."""
+    t, y = t0, y0
+    while y <= y1:
+        mod.observe([(track_id, np.array([x, y]), np.array([0.0, speed]))],
+                    t)
+        y += speed * dt
+        t += dt
+    return t - dt
+
+
+def test_person_walking_away_keeps_the_crossing_free():
+    """A walker passing in one direction only: no rhythm, no return time."""
+    mod = MapOfDynamics(MOD)
+    # Two passes more than max_interval apart: crossing, but no rhythm.
+    t = walk_once(mod, 2.0, track_id=1, t0=0.0)
+    t = walk_once(mod, 2.0, track_id=2, t0=t + MOD.max_interval + 5.0)
+    found = mod.crossings(PATH_X, 0.05, t)
+    assert len(found) == 1
+    crossing = found[0]
+    assert math.isnan(crossing.interval)
+    assert crossing.last_track == 2
+    # Last measured 4 m past the crossing: 4 - 0.45 m back at 1 m/s.
+    left = mod.leaver_return(crossing, t, 0.45)
+    assert left.time == pytest.approx(4.0 - 0.45, abs=0.2)
+    assert left.reason.startswith('track 2 left')
+    # The default rhythm would expect the next pass already.
+    assert mod.expected_pass(crossing, t) < 0.5
+    # Out of view: the bound counts down from the last measurement.
+    later = mod.leaver_return(crossing, t + 2.0, 0.45)
+    assert later.time == pytest.approx(left.time - 2.0, abs=1e-6)
+    assert mod.leaver_return(crossing, t + 10.0, 0.45).time == 0.0
+
+
+def test_leaver_bound_needs_the_track_of_the_last_pass():
+    mod = MapOfDynamics(MOD)
+    t = walk_once(mod, 2.0, track_id=1, t0=0.0)
+    t = walk_once(mod, 2.0, track_id=2, t0=t + 1.0)
+    crossing = mod.crossings(PATH_X, 0.05, t)[0]
+    # Forgotten after max_recent without a measurement.
+    mod.observe([], t + MOD.max_recent + 1.0)
+    assert mod.leaver_return(crossing, t + MOD.max_recent + 1.0,
+                             0.45) is None
+    # Not known after loading a map (track ids are of this run).
+    assert mod.leaver_return(dataclasses.replace(crossing, last_track=None),
+                             t, 0.45) is None
+
+
+# --- crossings close ahead keep their place -------------------------------
+
+def straight_from(x0, step=0.05, length=3.0):
+    """Path along +x from the robot at x0 (odom frame)."""
+    x = np.arange(0.0, length + step / 2.0, step) + x0
+    return np.column_stack([x, np.zeros_like(x)])
+
+
+def reported(path, s, near_s=math.nan, step=0.05):
+    """Make a crossing as MapOfDynamics.crossings reports it."""
+    index = int(round(s / step))
+    return Crossing(s=s, index=index, position=path[index].copy(),
+                    passes=4.0, last_pass=0.0, interval=8.0, speed=1.3,
+                    near_s=near_s)
+
+
+def hold(crossing):
+    return crossing.hold_start(0.25, 0.3, 0.05)
+
+
+def test_crossing_close_ahead_keeps_its_place():
+    memory = CrossingMemory(latch_distance=1.0)
+    path = straight_from(0.0)
+    ((first, held),) = memory.stabilize([reported(path, 1.0, 0.95)], path,
+                                        0.05, 0.0, hold)
+    assert held is not None
+    assert first.s == pytest.approx(1.0)
+    assert first.near_s == pytest.approx(0.95)
+    # The robot moved 0.1 m; the map now reports the crossing 0.15 m farther
+    # (cells passed again): the hold point stays where it was.
+    path = straight_from(0.1)
+    ((again, held_again),) = memory.stabilize(
+        [reported(path, 1.05, 1.05)], path, 0.05, 0.5, hold)
+    assert held_again is held
+    assert again.s == pytest.approx(0.9)
+    assert again.near_s == pytest.approx(0.85)
+    assert again.position == pytest.approx([1.0, 0.0])
+    assert again.interval == 8.0          # timing still from the map
+
+
+def test_far_crossing_follows_the_map():
+    memory = CrossingMemory(latch_distance=1.0)
+    path = straight_from(0.0)
+    ((found, held),) = memory.stabilize([reported(path, 2.5)], path, 0.05,
+                                        0.0, hold)
+    assert held is None
+    assert found.s == pytest.approx(2.5)
+    assert memory.held == []
+
+
+def test_crossing_not_reported_for_a_while_is_forgotten():
+    memory = CrossingMemory(latch_distance=1.0, timeout=2.0)
+    path = straight_from(0.0)
+    memory.stabilize([reported(path, 1.0)], path, 0.05, 0.0, hold)
+    memory.stabilize([], path, 0.05, 1.0, hold)
+    assert len(memory.held) == 1
+    memory.stabilize([], path, 0.05, 2.5, hold)
+    assert memory.held == []
+
+
+def test_two_crossings_close_ahead_are_held_apart():
+    memory = CrossingMemory(latch_distance=1.5)
+    path = straight_from(0.0)
+    first = memory.stabilize([reported(path, 0.8), reported(path, 1.6)],
+                             path, 0.05, 0.0, hold)
+    assert [held is not None for _, held in first] == [True, True]
+    # Reported in the other order, both shifted: each keeps its own place.
+    again = memory.stabilize([reported(path, 1.7), reported(path, 0.9)],
+                             path, 0.05, 0.1, hold)
+    assert [c.s for c, _ in again] == pytest.approx([1.6, 0.8])
+    assert again[0][1] is first[1][1] and again[1][1] is first[0][1]

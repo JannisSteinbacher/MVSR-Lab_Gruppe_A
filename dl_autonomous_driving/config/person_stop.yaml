@@ -126,10 +126,31 @@ person_stop:
       recent_factor: 2.5
       max_recent: 40.0
       # Drive at most slow_speed (m/s) while approaching a learned crossing:
-      # its zone (half_width around it) between slow_distance and 0.3 m
-      # ahead. Closer, a free gap is crossed at full speed.
+      # its zone (from hold_clearance before the walker's line, see below)
+      # between slow_distance and 0.3 m ahead. Closer, a free gap is crossed
+      # at full speed.
       slow_distance: 1.0
       slow_speed: 0.12
+      # Where the robot waits before a learned crossing: its front keeps
+      # hold_clearance (m) to the body edge (person_radius m beside the
+      # centre) of a person on the nearest part of the walker's line, i.e.
+      # 0.55 m before the centre of the first cell walked across (or of a
+      # pause spot in the crossing, e.g. the corner where the walker steps
+      # onto the lane and turns). Without it a corner merged with a curve of
+      # the path behind it was reported in the curve, and the robot waited
+      # on the corner.
+      person_radius: 0.25
+      hold_clearance: 0.3
+      # Once that hold point is slow_distance m ahead or closer, the
+      # crossing is fixed in place (odom frame): the map's 0.25 m cells moved
+      # it by 0.1-0.2 m from cycle to cycle, and the waiting robot crept
+      # towards the walker's line.
+      # The robot starts across a learned crossing only if it is across
+      # free_margin s (on top of st.time_buffer) before the person's expected
+      # return; then it keeps going unless it is held for 0.5 s (e.g. by a
+      # person the camera sees). Crossing walker: the 8 s gap leaves about
+      # 0.9 s after the robot's 5.7 s from the hold point, so at most ~0.8.
+      free_margin: 0.5
       # New tracks start with the typical velocity of their cell if it was
       # passed >= prior_passes times and one direction has >= prior_share of
       # the passes; velocity std. dev. prior_sigma (m/s) instead of
@@ -194,11 +215,18 @@ person_stop:
       # it, so a person stepping out from behind a corner is reacted to at
       # the first detection, not ~0.5 s later. Unknown: fewer than
       # unknown_hits detections (~0.5 s at 7/s) or velocity std. dev. above
-      # unknown_speed_sigma (m/s; it settles at ~0.5 after 3-4 detections,
-      # a map-of-dynamics prior starts at 0.6).
+      # unknown_speed_sigma (m/s; it settles at ~0.5 after 3-4 detections
+      # nearby, a map-of-dynamics prior starts at 0.6), and in any case only
+      # for unknown_time s after the first detection. Far away the velocity
+      # never settles (~0.8 m/s at 5.5 m, position noise ~1 m forward): a
+      # walker pacing its line 5.5 m ahead blocked the robot for as long as
+      # it was in view. After 0.5 s the constant-velocity prediction applies;
+      # a person really coming closer is measured more precisely with every
+      # metre (0.3 m at 3 m).
       approach_speed: 1.35
       unknown_hits: 4
       unknown_speed_sigma: 0.7
+      unknown_time: 0.5
 
     stairs:
       # Special case at the stairs (stairs_crossing.py), active only while the

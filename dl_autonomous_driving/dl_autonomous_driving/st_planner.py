@@ -32,7 +32,7 @@ stays in person_stop_node (short corridor check, always active).
 
 from dataclasses import dataclass, field
 import math
-from typing import Dict, List, Optional, Sequence, Set
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
@@ -90,6 +90,9 @@ class Plan:
     widened: np.ndarray
     yielding: Set[int] = field(default_factory=set)
     reason: str = ''
+    # No free profile: the sources that block even braking to a stop, with
+    # the time (s) they touch the robot. Empty otherwise.
+    blockers: List[Tuple[str, float]] = field(default_factory=list)
 
 
 def resample_path(points: np.ndarray, step: float,
@@ -290,6 +293,7 @@ class SpeedPlanner:
         for profile in profiles:
             profile.valid = self.first_hit(profile, widened) is None
         valid = [p for p in profiles if p.valid]
+        blockers: List[Tuple[str, float]] = []
         if valid:
             chosen = max(valid, key=lambda p: (round(p.s[-1], 3), p.v[1]))
             reason = 'free' if chosen is profiles[0] else chosen.name
@@ -298,7 +302,11 @@ class SpeedPlanner:
             # brake as hard as allowed; the hard stop in the node covers the
             # rest.
             chosen = self.simulate('brake', v0, 0.0)
+            blockers = self._blockers(chosen, occupancies)
             reason = 'no free profile, braking'
+            if blockers:
+                reason += ': ' + ', '.join(f'{label} at {t:.1f} s'
+                                           for label, t in blockers)
 
         self._update_yield(profiles[0], chosen, by_track)
         if self.yielding and chosen is not profiles[0]:
@@ -306,7 +314,22 @@ class SpeedPlanner:
                 str(t) for t in sorted(self.yielding))
         return Plan(speed=float(chosen.v[1]), chosen=chosen,
                     candidates=profiles, blocked=blocked, widened=widened,
-                    yielding=set(self.yielding), reason=reason)
+                    yielding=set(self.yielding), reason=reason,
+                    blockers=blockers)
+
+    def _blockers(self, profile: Profile,
+                  occupancies: Sequence[Occupancy]) -> List[Tuple[str, float]]:
+        """List the sources a profile runs into, with the time (s), soonest."""
+        out = []
+        for occ in occupancies:
+            cells = occ.blocked
+            if occ.kind == CV and occ.track_id in self.yielding:
+                cells = fill_back_in_time(cells)
+            k = self.first_hit(profile, widen_in_time(cells,
+                                                      self.buffer_steps))
+            if k is not None:
+                out.append((occ.label, k * self.config.time_step))
+        return sorted(out, key=lambda item: item[1])
 
     def _update_yield(self, fastest: Profile, chosen: Profile,
                       by_track: Dict[int, np.ndarray]) -> None:

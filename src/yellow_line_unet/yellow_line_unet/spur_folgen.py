@@ -1,6 +1,7 @@
 """Spurfolge zwischen den gelben Linien mit zufälliger Wahl an Kreuzungen.
 
 Subscribes /yellow_lines/mask (mono8), /yellow_lines/overlay (bgr8), /odom,
+/person_detector/detections (vision_msgs/Detection2DArray, nur für den Weg-Check),
 publishes /cmd_vel (geometry_msgs/TwistStamped), /lane/birdseye (bgr8 debug view) and
 /lane/path (nav_msgs/Path, Frame odom): der gespeicherte Weg ab dem Roboter, höchstens
 `path_publish_length` m (an Kreuzungen nach der Wahl inkl. gewähltem Ausgang). Leer, solange
@@ -12,14 +13,28 @@ kein Weg gespeichert ist. person_stop (Modus st) plant darauf die Geschwindigkei
 Ablauf pro Kamerabild:
   1. Maske in die Draufsicht (Meter) bringen, Weg suchen (skelett.find_way): Skelett der
      freien Fläche = Mittelpunkte der einbeschriebenen Kreise. Liefert den Weg vom Roboter
-     bis zur ersten Kreuzung und dort die Ausgänge.
+     bis zur ersten Kreuzung und dort die Ausgänge. Was erkannte Personen verdecken (ihre
+     Box im Kamerabild, in die Draufsicht projiziert; bis `occl_hold` s nach der letzten
+     Erkennung), zählt dabei als nicht gesehen, wie der Bereich außerhalb des Bildes: Dort
+     fehlt sonst ein Stück Linie und der Weg führt durch die Lücke aus der Spur. Der Weg
+     endet dann dort, wo sein Kreis die verdeckte Fläche berührt (dahinter ist eine Seite der
+     Spur nicht gesehen und das Skelett rückt zur Lücke hin); ist er kürzer als der
+     gespeicherte, bleibt der gespeicherte (siehe 2.). Auch eine Wand wird hinter einer
+     Person nicht vermutet. Wird die Person nicht erkannt, füllt das Liniengedächtnis die
+     Lücke: Linienstücke, die in den letzten `line_hold` s zu sehen waren und jetzt fehlen,
+     werden per Odometrie ergänzt (LinienGedaechtnis).
   2. FOLGEN: Der Weg wird in Odometrie-Koordinaten gespeichert und per Pure Pursuit
      abgefahren. Ein neuer Weg ersetzt den gespeicherten nur, wenn er mindestens so weit
      reicht. So bleibt z.B. eine Kurve gespeichert, die seitlich aus dem Bild läuft.
-     Plausibilität: Weicht der neue Weg auf den ersten `dev_check_len` m, soweit der
-     gespeicherte Weg dort noch verläuft, mehr als `max_dev` m von ihm ab, wird er verworfen
-     (z.B. ein Mensch verdeckt eine Linie, der Weg führt durch die Lücke aus der Spur).
+     Zusätzlich, nur solange eine erkannte Person einen Teil der Draufsicht verdeckt (falls
+     ihre Box die Lücke nicht ganz abdeckt): Weicht der neue Weg auf den ersten
+     `dev_check_len` m, soweit der gespeicherte Weg dort noch verläuft, mehr als `max_dev` m
+     von ihm ab, wird er verworfen. Ohne verdeckende Person ersetzt jeder neue Weg den alten
+     wie oben, sonst hielte der Check auch einen falschen oder ungenau gemessenen Weg fest.
      Ist der gespeicherte Weg zu Ende (Sackgasse, nichts mehr zu sehen), hält der Roboter.
+     Kommt der gespeicherte Weg einer jetzt sichtbaren Linie näher als `line_clear` m, wird
+     er davor abgeschnitten (auch beim Anfahren einer Wand): Ein einmal falsch gespeicherter
+     Weg würde sonst nie ersetzt, weil der richtige neue meist kürzer ist.
   3. Wird dieselbe Kreuzung (>= 2 Ausgänge) in `confirm` der letzten `confirm_window`
      Bilder gesehen, werden Mittelpunkt und Ausgänge gespeichert -> KREUZUNG. Ab jetzt
      werden neu erkannte Wege verworfen (nur Lage/Verlauf derselben Kreuzung wird beim
@@ -107,6 +122,58 @@ class Draufsicht:
         return np.stack([self.x_to_row(pts[:, 0] - cam_x), self.y_to_col(pts[:, 1])], 1)
 
 
+class LinienGedaechtnis:
+    """Gelbe Linien der letzten `hold` s, per Odometrie in die aktuelle Draufsicht gelegt.
+
+    Eine Linie verschwindet nicht von einem Bild zum nächsten. Fehlt ein Stück, das kurz
+    vorher an dieser Stelle zu sehen war, steht meist eine Person darauf. Wird sie nicht
+    erkannt (keine Box, z.B. halb am Bildrand), führt die Lücke sonst den Weg aus der Spur.
+    Ergänzt wird nur, wo im aktuellen Bild auf `gap` m keine Linie ist: Ein leicht versetztes
+    altes Bild (Bildzeit vs. Odometrie, z.B. beim Drehen) verbreitert so nicht die echte
+    Linie. Alte Bilder, die um mehr als `max_turn` rad gedreht aufgenommen wurden, zählen
+    nicht: Beim Anfahren und Abbremsen einer Drehung hinkt die Odometrie dem Bild hinterher,
+    das erzeugt sonst Geisterlinien. Gespeichert wird höchstens alle `every` s ein Bild; jedes
+    wird einmal direkt in die aktuelle Lage gebracht, nicht von Bild zu Bild weitergeschoben
+    (das würde Rundungsfehler aufsummieren). Gemerkt werden nur wirklich gesehene Linien,
+    keine ergänzten: Steht eine Person länger als `hold` s unerkannt auf der Linie, ist die
+    Lücke wieder offen.
+    """
+
+    def __init__(self, view, cam_x, hold=4.0, gap=0.15, max_turn=0.2, every=0.1):
+        self.v, self.cam_x, self.hold = view, cam_x, hold
+        self.max_turn, self.every = max_turn, every
+        k = max(3, int(2 * gap * view.s) | 1)
+        self.kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+        self.frames = []          # (Zeit, Pose (x, y, yaw), Linien Draufsicht uint8)
+
+    def _affine(self, pose, old_pose):
+        """2x3-Matrix: Pixel der aktuellen Draufsicht -> Pixel der alten (gleicher Boden)."""
+        v = self.v
+        px = np.array([[0.0, 0.0], [0.0, v.bw], [v.bh, 0.0]])
+        old = v.base_to_px(odom_to_base(base_to_odom(v.px_to_base(px, self.cam_x), pose),
+                                        old_pose), self.cam_x)
+        # cv2 rechnet mit (x, y) = (col, row)
+        return cv2.getAffineTransform(px[:, ::-1].astype(np.float32),
+                                      old[:, ::-1].astype(np.float32))
+
+    def fill(self, lines, pose, now):
+        """lines: Draufsicht bool (True = gelb). Rückgabe: Linien plus ergänzte Lücken
+        (bool) und nur die ergänzten Pixel (für das Debug-Bild)."""
+        v = self.v
+        self.frames = [f for f in self.frames if now - f[0] <= self.hold]
+        mem = np.zeros((v.bh, v.bw), np.uint8)
+        for _, old_pose, old in self.frames:
+            if abs(math.remainder(pose[2] - old_pose[2], 2 * math.pi)) > self.max_turn:
+                continue
+            mem |= cv2.warpAffine(old, self._affine(pose, old_pose), (v.bw, v.bh),
+                                  flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP)
+        if not self.frames or now - self.frames[-1][0] >= self.every:
+            self.frames.append((now, pose, lines.astype(np.uint8)))
+        near = cv2.dilate(lines.astype(np.uint8), self.kernel) > 0
+        added = (mem > 0) & ~near & v.valid
+        return lines | added, added
+
+
 def base_to_odom(pts, pose):
     x0, y0, yaw = pose
     c, s = math.cos(yaw), math.sin(yaw)
@@ -161,15 +228,18 @@ def _corridor(v, width):
     return max(0, c - int(width * v.s)), c, min(v.bw, c + int(width * v.s))
 
 
-def find_wall(v, lines, width=1.3, gap=0.3, min_len=0.2, tol=0.3, look=2.0, min_look=0.4):
+def find_wall(v, lines, width=1.3, gap=0.3, min_len=0.2, tol=0.3, look=2.0, min_look=0.4,
+              hidden=None):
     """Sackgasse? Linie links und rechts der Fahrspur vom Roboter aus nach vorne verfolgen
     (Lücken < gap m überbrücken). Wand vermutet, wenn beide >= min_len m lang sind, auf
     gleicher Höhe enden (< tol m) und dahinter auf look m keine Linie ist, soweit sichtbar
     (mind. min_look m). Gesucht wird je width m links/rechts der Mitte. Bei Kreuzungen
     und Kurven kommt hinter den Enden wieder eine Linie.
 
-    lines: Draufsicht bool (True = Linie). Rückgabe None oder dict mit 'x' (Abstand der
-    Linienenden vor der Kamera, m) und Zeilen/Spalten für das Debug-Bild."""
+    lines: Draufsicht bool (True = Linie). hidden: verdeckte Draufsicht (bool, z.B. hinter
+    einer Person) oder None; ist dahinter etwas verdeckt, keine Wand (die Linien enden dann
+    nur scheinbar). Rückgabe None oder dict mit 'x' (Abstand der Linienenden vor der Kamera,
+    m) und Zeilen/Spalten für das Debug-Bild."""
     s = v.s
     c0, c, c1 = _corridor(v, width)
 
@@ -191,6 +261,8 @@ def find_wall(v, lines, width=1.3, gap=0.3, min_len=0.2, tol=0.3, look=2.0, min_
     r0 = max(0, top - int(look * s))                      # oben endet die Draufsicht
     if top - r0 < min_look * s or v.valid[r0:top, c0:c1].mean() < 0.8:
         return None                                       # dahinter zu wenig zu sehen
+    if hidden is not None and hidden[r0:top, c0:c1].any():
+        return None                                       # dahinter verdeckt eine Person
     if lines[r0:top, c0:c1].any():
         return None                                       # dahinter neue Linie
     return {'x': float(v.row_x[(el + er) // 2]), 'rows': (int(el), int(er)), 'cols': (c0, c1),
@@ -214,6 +286,7 @@ def main():
     from rclpy.executors import MultiThreadedExecutor
     from rclpy.node import Node
     from sensor_msgs.msg import Image
+    from vision_msgs.msg import Detection2DArray
 
     class SpurFolgen(Node):
         def __init__(self):
@@ -240,6 +313,9 @@ def main():
             self.lost_timeout = p('lost_timeout', 0.7)    # s ohne Maske -> anhalten
             self.max_dev = p('max_dev', 0.25)             # neuer Weg weicht mehr ab (m): verwerfen
             self.dev_check_len = p('dev_check_len', 1.2)  # ... geprüft auf so vielen m
+            self.occl_hold = p('occl_hold', 0.5)          # Personenbox so lange (s) behalten
+            self.line_hold = p('line_hold', 4.0)          # Linien so lange (s) merken, 0 = aus
+            self.line_clear = p('line_clear', 0.1)        # gespeicherter Weg näher an Linie: kürzen
             # Kreuzung
             self.confirm = p('confirm', 4)                # Kreuzung in so vielen ...
             self.window = p('confirm_window', 6)          # ... der letzten Bilder sehen
@@ -261,6 +337,7 @@ def main():
 
             self.bridge = CvBridge()
             self.view = None              # Draufsicht, beim ersten Bild angelegt
+            self.memory = None            # LinienGedaechtnis, beim ersten Bild angelegt
             self.overlay = None
             self.pose = None              # (x, y, yaw) aus /odom
             self.odometer = 0.0           # gefahrene Strecke (m)
@@ -269,6 +346,9 @@ def main():
             self.path = None              # gespeicherter Weg (N, 2), Odometrie
             self.path_i = 0               # Fortschritt auf self.path
             self.rejected = None          # zuletzt verworfener Weg (Odometrie), Debug-Bild
+            self.trimmed = None           # zuletzt abgeschnittener Teil (Odometrie), Debug-Bild
+            self.boxes = []               # Personen (cx, cy, w, h) im Kamerabild, zuletzt erkannt
+            self.boxes_t = -math.inf      # ... zu dieser Zeit
             self.hist = []                # Kreuzungen der letzten Bilder (Odometrie) oder None
             self.visited = []             # erledigte Kreuzungen: (Mitte Odometrie, odometer)
             self.junc = None              # gespeicherte Kreuzung, siehe store_junction()
@@ -289,6 +369,9 @@ def main():
                                      self.on_overlay, 1, callback_group=g_img)
             self.create_subscription(Image, p('mask_topic', '/yellow_lines/mask'),
                                      self.on_mask, 1, callback_group=g_img)  # neuestes Bild
+            self.create_subscription(Detection2DArray,
+                                     p('detections_topic', '/person_detector/detections'),
+                                     self.on_detections, 10, callback_group=g_img)
             self.create_timer(0.05, self.on_timer, callback_group=g_drive)
             self.get_logger().info(f'Spurfolge bereit, drive={self.drive}, seed={seed}')
 
@@ -300,6 +383,26 @@ def main():
             if self.pose is not None:
                 self.odometer += math.hypot(pose[0] - self.pose[0], pose[1] - self.pose[1])
             self.pose = pose
+
+        def on_detections(self, msg):
+            boxes = [(d.bbox.center.position.x, d.bbox.center.position.y,
+                      d.bbox.size_x, d.bbox.size_y) for d in msg.detections]
+            if boxes:
+                self.boxes, self.boxes_t = boxes, self.now()
+
+        def occlusion(self, shape):
+            """Teil der Draufsicht (bool), den erkannte Personen verdecken: ihre Boxen im
+            Kamerabild (gleiche Größe wie die Maske), in die Draufsicht projiziert. Dahinter kann
+            eine Linie fehlen. None, wenn dort nichts verdeckt ist oder die letzte Erkennung
+            älter als occl_hold s ist."""
+            if self.now() - self.boxes_t > self.occl_hold:
+                return None
+            img = np.zeros(shape, np.uint8)
+            for cx, cy, w, h in self.boxes:
+                cv2.rectangle(img, (int(cx - w / 2), int(cy - h / 2)),
+                              (int(cx + w / 2), int(cy + h / 2)), 255, -1)
+            occl = (self.view.warp(img, nearest=True) > 0) & self.view.valid
+            return occl if occl.sum() >= 20 else None
 
         def on_overlay(self, msg):
             self.overlay = self.bridge.imgmsg_to_cv2(msg, 'bgr8')
@@ -343,8 +446,17 @@ def main():
                 self.view = Draufsicht(mask.shape[1], mask.shape[0], **self.cam)
             v = self.view
             lines = v.warp(mask, nearest=True) > 127
-            way = find_way(v, lines, self.min_radius)
-            wall = find_wall(v, lines, **self.wall_args) if self.wall_on else None
+            # Lücken in kurz vorher gesehenen Linien füllen (Person darauf, nicht erkannt).
+            pose, added = self.pose, None
+            if pose is not None and self.line_hold > 0:
+                if self.memory is None:
+                    self.memory = LinienGedaechtnis(v, self.cam_x, self.line_hold)
+                lines, added = self.memory.fill(lines, pose, self.now())
+            occl = self.occlusion(mask.shape)
+            # Hinter einer Person fehlt die Linie: dort ist nichts gesehen (wie außerhalb des
+            # Bildes), sonst führt der Weg durch die Lücke aus der Spur.
+            way = find_way(v, lines, self.min_radius, hidden=occl)
+            wall = find_wall(v, lines, hidden=occl, **self.wall_args) if self.wall_on else None
             n = int(self.smooth_m * v.s)                        # Weg und Ausgänge glätten
             way['path'] = smooth_path(way['path'], n)
             way['exits'] = [smooth_path(e, n) for e in way['exits']]
@@ -352,12 +464,17 @@ def main():
                 self.last_mask = self.now()
                 if self.pose is None:
                     self.get_logger().warn('keine /odom-Daten', throttle_duration_sec=2)
-                elif self.state == FOLLOW:
-                    if not (self.wall_on and self.update_wall(wall, lines)):
-                        self.update_follow(way)
+                elif self.state in (FOLLOW, WALL):
+                    # Gespeicherter Weg über eine jetzt sichtbare Linie: davor kürzen. In FOLGEN
+                    # gewinnt dann der neue Weg, an der Wand wird vor der Linie gedreht.
+                    seen = v.valid if occl is None else v.valid & ~occl
+                    self.trim_path(way['dt'], seen)
+                    if self.state == FOLLOW and not (
+                            self.wall_on and self.update_wall(wall, lines)):
+                        self.update_follow(way, occl is not None)
                 elif self.state == JUNCTION:
                     self.refine_junction(way)       # sonst wird der neue Weg verworfen
-                dbg = self.render_debug(way, wall)
+                dbg = self.render_debug(way, wall, occl, added)
             img = self.bridge.cv2_to_imgmsg(dbg, 'bgr8')
             img.header = msg.header
             self.pub_dbg.publish(img)
@@ -365,7 +482,8 @@ def main():
         def to_odom(self, px):
             return base_to_odom(self.view.px_to_base(px, self.cam_x), self.pose)
 
-        def update_follow(self, way):
+        def update_follow(self, way, occluded=False):
+            """occluded: eine Person verdeckt einen Teil der Draufsicht (Weg-Check an)."""
             obs = None                                          # Kreuzung in diesem Bild
             if way['node'] is not None and self.wall_cand is None:   # nicht bei vermuteter Wand
                 node = self.to_odom(way['node'])[0]
@@ -383,14 +501,39 @@ def main():
             new = self.to_odom(way['path'])
             self.rejected = None
             if self.path is None or path_length(new) >= self.rest_length() - 0.2:
-                dev = self.deviation(new)
+                dev = self.deviation(new) if occluded else 0.0
                 if dev > self.max_dev:
                     self.rejected = new
                     self.get_logger().warn(
-                        f'Neuer Weg weicht {dev:.2f} m vom gespeicherten ab (Lücke in einer '
-                        f'Linie?), verworfen', throttle_duration_sec=1.0)
+                        f'Person verdeckt die Spur, neuer Weg weicht {dev:.2f} m vom '
+                        f'gespeicherten ab, verworfen', throttle_duration_sec=1.0)
                     return
                 self.path, self.path_i = new, 0
+
+        def trim_path(self, dt, seen):
+            """Gespeicherten Weg vor der ersten Stelle abschneiden, an der er einer jetzt
+            sichtbaren Linie näher als line_clear m kommt (dt: Abstand zur Linie in px aus
+            find_way, seen: gesehene Draufsicht ohne Verdecktes). Ein Weg, der einmal falsch
+            gespeichert wurde (z.B. durch die Lücke hinter einer Person), wird sonst nie
+            ersetzt: Ein richtiger neuer Weg ist oft kürzer und gilt erst, wenn er mindestens
+            so weit reicht. find_way hält selbst clear_min (0.2 m) Abstand."""
+            self.trimmed = None
+            if self.path is None or dt is None or len(self.path) - self.path_i < 2:
+                return
+            v, rest = self.view, self.path[self.path_i:]
+            px = np.round(v.base_to_px(odom_to_base(rest, self.pose), self.cam_x)).astype(int)
+            inside = (px[:, 0] >= 0) & (px[:, 0] < v.bh) & (px[:, 1] >= 0) & (px[:, 1] < v.bw)
+            r, c = np.clip(px[:, 0], 0, v.bh - 1), np.clip(px[:, 1], 0, v.bw - 1)
+            bad = np.flatnonzero(inside & seen[r, c] & (dt[r, c] < self.line_clear * v.s))
+            if not len(bad):
+                return
+            k = max(int(bad[0]), 1)
+            self.trimmed = rest[k - 1:]
+            self.path, self.path_i = rest[:k], 0
+            ahead = float(np.hypot(*odom_to_base(rest[k - 1:k], self.pose)[0]))
+            self.get_logger().warn(
+                f'Gespeicherter Weg kommt {ahead:.2f} m voraus einer Linie zu nahe, gekürzt',
+                throttle_duration_sec=1.0)
 
         def deviation(self, new):
             """Größte Abweichung (m) des neuen Wegs vom gespeicherten, auf den ersten
@@ -644,14 +787,24 @@ def main():
             self.set_state(FOLLOW)
 
         # --- Debug-Bild ---
-        def render_debug(self, way, wl):
-            """way: erkannter Weg (find_way), wl: Wand in diesem Bild (find_wall) oder None."""
+        def render_debug(self, way, wl, occl=None, added=None):
+            """way: erkannter Weg (find_way), wl: Wand in diesem Bild (find_wall) oder None,
+            occl: von Personen verdeckter Teil (occlusion) oder None, added: aus dem
+            Liniengedächtnis ergänzte Linienpixel oder None."""
             v = self.view
             out = (v.warp(self.overlay) if self.overlay is not None
                    else np.zeros((v.bh, v.bw, 3), np.uint8))
             out[~v.valid] //= 3
+            if occl is not None:                                # verdeckt: blau getönt
+                out[occl] = out[occl] // 2 + np.array([120, 0, 0], np.uint8)
+            if added is not None and added.any():               # ergänzte Linie: orange
+                out[added] = (0, 128, 255)
             draw_way(out, way, s=v.s)                           # erkannt: Kreise, Weg, Kreuzung
             text = self.state
+            if occl is not None:
+                text += ' Person verdeckt'
+            if added is not None and added.any():
+                text += ' Linie ergaenzt'
             if wl is not None:                                  # Wand in diesem Bild: rot
                 (c0, c1), (el, er) = wl['cols'], wl['rows']
                 cm = (c0 + c1) // 2
@@ -671,6 +824,9 @@ def main():
                 if self.rejected is not None:                   # verworfener Weg: rot
                     polyline(out, to_px(self.rejected), (0, 0, 255), 2)
                     text += ' Weg verworfen'
+                if self.trimmed is not None and len(self.trimmed) >= 2:   # gekürzt: rot
+                    polyline(out, to_px(self.trimmed), (0, 0, 255), 2)
+                    text += ' Weg gekuerzt'
                 for wpos in [w['pos'] for w in (self.wall_cand, self.wall) if w is not None]:
                     c = to_px(wpos[None])[0]                    # vermutete/gespeicherte Wand
                     cv2.drawMarker(out, (int(c[1]), int(c[0])), (0, 0, 255),

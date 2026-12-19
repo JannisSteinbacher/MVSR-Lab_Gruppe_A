@@ -175,6 +175,35 @@ def test_out_of_view_person_walking_away_may_return():
     assert time is not None
 
 
+def test_no_turn_around_when_the_return_is_known():
+    tracker = PersonTracker(TrackerConfig())
+    # Same walker; the map of dynamics knows when it is back, so the node
+    # passes its id in no_turn: only the constant-velocity prediction is left.
+    stamp = walk(tracker, (0.8, -0.2), (0.0, 1.35), frames=4)
+    tracker.update(stamp + 0.3, [], never_visible)
+    (track,) = tracker.tracks
+    views = check_tracks(tracker, ROBOT, stamp + 0.3, STRAIGHT, CORRIDOR,
+                         no_turn={track.id})
+    assert [v.conflict_time for v in views] == [None]
+
+
+def test_walker_leaving_a_crossing_out_of_view_moves_at_learned_speed():
+    tracker = PersonTracker(TrackerConfig())
+    # Seen only briefly while crossing: the tracker estimates 0.7 m/s, the
+    # walker really walks 1.35 m/s and is out of the corridor 0.35 s later.
+    stamp = walk(tracker, (0.6, 0.35 - 3 * FRAME_DT * 0.7), (0.0, 0.7),
+                 frames=4)
+    tracker.update(stamp + 0.35, [], never_visible)
+    (track,) = tracker.tracks
+    slow = check_tracks(tracker, ROBOT, stamp + 0.35, STRAIGHT, CORRIDOR,
+                        no_turn={track.id})
+    assert slow[0].conflict_time == 0.0
+    learned = check_tracks(tracker, ROBOT, stamp + 0.35, STRAIGHT, CORRIDOR,
+                           no_turn={track.id},
+                           walk_away={track.id: np.array([0.0, 1.35])})
+    assert learned[0].conflict_time is None
+
+
 def test_visible_person_walking_away_does_not_block():
     tracker = PersonTracker(TrackerConfig())
     stamp = walk(tracker, (0.8, 0.8), (0.0, 1.35), frames=4)
@@ -201,6 +230,25 @@ def test_new_person_beside_lane_blocks_until_velocity_known():
     stamp = walk(tracker, (0.6, 1.0), (0.0, 0.0), frames=8, t0=FRAME_DT)
     assert not tracker.velocity_unknown(tracker.tracks[0])
     assert conflict_times(tracker, stamp) == [None]
+
+
+def test_far_person_is_assumed_to_approach_only_while_new():
+    config = TrackerConfig()
+    tracker = PersonTracker(config)
+    # Walker pacing its line 5.5 m ahead, across the robot's heading (as in
+    # the simulation): the floor position there is ~1 m uncertain forward.
+    for i in range(15):
+        stamp = i * FRAME_DT
+        tracker.update(stamp, [CAMERA.measurement(1.5 - 1.35 * stamp, 5.5,
+                                                  ROBOT)], always_visible)
+        if i == 0:
+            assert tracker.velocity_unknown(tracker.tracks[0])
+    (track,) = tracker.tracks
+    sigma = math.sqrt(float(np.linalg.eigvalsh(track.covariance[2:, 2:])[-1]))
+    # The velocity stays uncertain, but the person is no longer new.
+    assert sigma > config.unknown_speed_sigma
+    assert stamp - track.born >= config.unknown_time
+    assert not tracker.velocity_unknown(track)
 
 
 def test_approach_hypothesis_can_be_switched_off():
