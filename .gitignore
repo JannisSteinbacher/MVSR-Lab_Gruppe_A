@@ -1,7 +1,5 @@
-# VS Code C/C++ browse cache (large, regenerated)
-.vscode/browse.vc*.db*
-.vscode/ipch/
-.vscode/settings.json
+# VS Code settings (local to each machine)
+.vscode/
 
 
 # ROS 2 / colcon build artifacts (wherever the workspace is built)
