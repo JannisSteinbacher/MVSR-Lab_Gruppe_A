@@ -49,12 +49,23 @@ SPUR_FOLGEN = {
     'acc': (0.5, float, 'Max. Beschleunigung/Bremsung (m/s²)'),
     'smooth_path': (0.15, float, 'Weg über so viele m glätten'),
     'lost_timeout': (0.7, float, 'So viele s ohne Maske -> anhalten'),
+    'max_dev': (0.25, float, 'Neuer Weg weicht mehr ab (m): verwerfen, z.B. Lücke durch Mensch'),
+    'dev_check_len': (1.2, float, 'Abweichung auf so vielen m ab dem Roboter prüfen'),
+    'occl_hold': (0.5, float, 'Box einer Person so viele s nach der letzten Erkennung als '
+                              'verdeckt (nicht gesehen) behandeln'),
+    'line_hold': (4.0, float, 'Linien so viele s merken und Lücken damit füllen '
+                              '(Person nicht erkannt); 0 = aus'),
+    'line_clear': (0.1, float, 'Gespeicherter Weg näher an einer sichtbaren Linie (m): '
+                               'davor kürzen'),
+    'detections_topic': ('/person_detector/detections', str,
+                         'Personen-Erkennungen (vision_msgs/Detection2DArray) für die Verdeckung'),
     # Kreuzung
     'confirm': (4, int, 'Kreuzung in so vielen ...'),
     'confirm_window': (6, int, '... der letzten Bilder sehen, dann gilt sie als bestätigt'),
     'exit_drive': (0.5, float, 'So viele m hinter dem Mittelpunkt wieder FOLGEN'),
     'choose_dist': (0.5, float, 'So weit vor dem Mittelpunkt den Ausgang wählen (m)'),
     'turn_in_place': (100.0, float, 'Ausgang spitzer als so viele Grad: anhalten und drehen'),
+    'revisit_dist': (1.5, float, 'Erledigte Kreuzung erst nach so vielen m Fahrt wieder beachten'),
     'seed': (-1, int, 'Zufallswahl an Kreuzungen; < 0: zufällig, sonst reproduzierbar'),
     # Wand (Sackgasse)
     'wall': (True, bool, 'false: keine Wand-Erkennung'),

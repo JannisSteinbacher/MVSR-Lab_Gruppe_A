@@ -28,6 +28,8 @@ setup(
         'console_scripts': [
             'person_detector = dl_autonomous_driving.person_detector_node:main',
             'person_stop = dl_autonomous_driving.person_stop_node:main',
+            'person_at_stairs = '
+            'dl_autonomous_driving.person_at_stairs_node:main',
         ],
     },
 )

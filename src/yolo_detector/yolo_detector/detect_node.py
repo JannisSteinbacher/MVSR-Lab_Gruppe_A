@@ -1,7 +1,8 @@
-"""Live YOLO object detection on the camera stream.
+"""Live YOLO26 pose detection with ByteTrack tracking on the camera stream.
 
-Publishes /yolo/detections (vision_msgs/Detection2DArray), /yolo/overlay (bgr8)
-and relays /camera/camera_info to /yolo/camera_info.
+Publishes /yolo/detections (vision_msgs/Detection2DArray, Detection2D.id = track ID),
+/yolo/overlay (bgr8, boxes + skeletons + IDs) and relays /camera/camera_info to
+/yolo/camera_info.
 ros2 run yolo_detector detect
 """
 import os
@@ -18,7 +19,8 @@ from sensor_msgs.msg import CameraInfo, Image
 from ultralytics import YOLO
 from vision_msgs.msg import Detection2D, Detection2DArray, ObjectHypothesisWithPose
 
-MODEL_PATH = os.path.join(get_package_share_directory('yolo_detector'), 'models', 'yolo11n.pt')
+MODEL_PATH = os.path.join(get_package_share_directory('yolo_detector'), 'models',
+                          'yolo26s-pose.pt')
 
 
 class Detector(Node):
@@ -27,9 +29,14 @@ class Detector(Node):
         topic = self.declare_parameter('image_topic', '/camera/image_raw').value
         # Path to weights (.pt) or name of an official model (auto-downloaded).
         model_path = self.declare_parameter('model_path', MODEL_PATH).value
-        self.conf = self.declare_parameter('conf', 0.25).value
+        # Detector threshold. ByteTrack needs the low-score boxes (0.1..0.25) for its second
+        # matching stage; new tracks only start above new_track_thresh (0.25) in the
+        # tracker config, so 0.1 does not add false tracks.
+        self.conf = self.declare_parameter('conf', 0.1).value
         self.iou = self.declare_parameter('iou', 0.45).value
         self.imgsz = self.declare_parameter('imgsz', 640).value
+        # Ultralytics tracker config: 'bytetrack.yaml', 'botsort.yaml' or a path.
+        self.tracker = self.declare_parameter('tracker', 'bytetrack.yaml').value
         self.dev = 'cuda' if torch.cuda.is_available() else 'cpu'
         self.model = YOLO(model_path)
         self.names = self.model.names
@@ -50,18 +57,27 @@ class Detector(Node):
         self.pub_info = self.create_publisher(CameraInfo, '/yolo/camera_info', 10)
         self.create_subscription(CameraInfo, info_topic, self.pub_info.publish,
                                  qos_profile_sensor_data)
-        self.get_logger().info(f'Loaded {model_path} on {self.dev}, listening on {topic}')
+        self.get_logger().info(f'Loaded {model_path} on {self.dev}, tracker {self.tracker}, '
+                               f'listening on {topic}')
 
     def on_image(self, msg):
         bgr = self.bridge.imgmsg_to_cv2(msg, 'bgr8')
-        res = self.model.predict(bgr, conf=self.conf, iou=self.iou, imgsz=self.imgsz,
-                                 classes=self.classes, device=self.dev, verbose=False)[0]
+        # persist=True keeps the tracker state between the single-frame calls.
+        res = self.model.track(bgr, persist=True, tracker=self.tracker, conf=self.conf,
+                               iou=self.iou, imgsz=self.imgsz, classes=self.classes,
+                               device=self.dev, verbose=False)[0]
+        # Without any track in this frame Ultralytics passes the raw boxes through
+        # (no IDs, down to conf 0.1): drop them so only tracked persons are published.
+        if res.boxes.id is None:
+            res = res[:0]
 
         out = Detection2DArray(header=msg.header)
         boxes = res.boxes
-        for (cx, cy, w, h), score, cls in zip(boxes.xywh.tolist(), boxes.conf.tolist(),
-                                              boxes.cls.int().tolist()):
+        for (cx, cy, w, h), score, cls, tid in zip(boxes.xywh.tolist(), boxes.conf.tolist(),
+                                                   boxes.cls.int().tolist(),
+                                                   boxes.id.int().tolist() if len(boxes) else []):
             d = Detection2D(header=msg.header)
+            d.id = str(tid)
             d.bbox.center.position.x, d.bbox.center.position.y = cx, cy
             d.bbox.size_x, d.bbox.size_y = w, h
             hyp = ObjectHypothesisWithPose()
