@@ -39,7 +39,8 @@ wheel odometry (`/odom`) is used.
   yellow_line_unet/detect (U-Net)                dl_autonomous_driving/person_detector (YOLO11s)
                  │ /yellow_lines/mask                            │ /person_detector/detections
                  ▼                                               │ (floor position per person)
-  yellow_line_unet/spur_folgen  ◄── /odom ──►                    ▼
+  yellow_line_unet/spur_folgen  ◄── person boxes (occlusion) ────┤
+                 │      ▲ /odom (both)                           ▼
                  │ /cmd_vel_lane, /lane/path  dl_autonomous_driving/person_stop
                  └──────────────────────────► (tracking, map of dynamics, crossings,
                                                learned gaps, emergency stop)
@@ -58,8 +59,13 @@ wheel odometry (`/odom`) is used.
   the robot is across. The steering is scaled to keep the lane follower's
   curve. A short corridor right ahead of the robot stops it at once if a
   person is predicted to enter it.
-- A single `rqt_image_view` window shows the camera image with person boxes,
-  a red **STOP** / green **DRIVE** label, the state, the mode and the reason.
+- The lane follower also reads the person detections: the floor area a
+  person hides is treated as "not seen", so the path does not run through
+  the gap a person leaves in a yellow line (6.1).
+- Two `rqt_image_view` windows open: the status view (camera image with
+  person boxes, a red **STOP** / green **DRIVE** label, the state, the mode
+  and the reason) and the lane follower's bird's-eye view. Each can be
+  switched off (5.1).
 
 ## 2. Repository structure
 
@@ -96,6 +102,7 @@ MVSR-Lab/
 │   ├── warehouse_world/              provided simulation (Gazebo world, TurtleBot3 + camera)
 │   └── yellow_line_unet/             U-Net line segmentation + lane following (ament_python)
 │       └── models/yellow_lines_unet.pt    trained U-Net
+├── Presentation/                     project presentation (pptx) and its images
 ├── install.sh                        one-shot installation + build
 ├── setup_env.sh                      environment for every new terminal
 └── requirements.txt                  Python packages for the virtual environment
@@ -277,6 +284,10 @@ ros2 launch yellow_line_unet spur_folgen.launch.py               # terminal 2
 ros2 launch yellow_line_unet spur_folgen.launch.py drive:=false  # debug views only
 ```
 
+Without the person detector, the occlusion handling and the plausibility
+check of the lane follower (6.1) are inactive; line memory and path
+trimming still work.
+
 Drive the robot manually (e.g. towards the walking persons):
 
 ```bash
@@ -309,12 +320,36 @@ similarly coloured pillars and boxes).
   centreline (skeleton of the free area, `skelett.py`) is followed with pure
   pursuit.
 - **KREUZUNG**: a junction confirmed in 4 of the last 6 frames; one exit is
-  chosen at random.
+  chosen at random. A junction that has been passed is ignored until the
+  robot has driven 1.5 m (`revisit_dist`), so it is not chosen twice in a
+  row; coming back later (e.g. after a dead end) it is chosen again.
 - **WAND**: both lines end at the same height with nothing behind them; the
   robot stops in front of the line ends, turns by 180° and follows again.
   The same turn is made when the path has ended for `end_turn_time` (3 s),
   and when `person_stop` asks for it on `/person_stop/turn_around` (a shared
   stretch without a window, 6.3).
+
+**Persons on the lines.** A person standing on or in front of a yellow line
+leaves a gap in the mask. Without care, the free area and the path run out
+of the lane through that gap. Four measures (details in the
+[yellow_line_unet README](src/yellow_line_unet/README.md), section 6):
+
+- **Occlusion** (`occl_hold` 0.5 s): the person boxes from
+  `/person_detector/detections` are projected into the bird's-eye view. The
+  area they hide counts as *not seen*, like the area outside the image:
+  neither free nor a wall. The path ends where it would touch such an area,
+  and no dead end is assumed behind hidden line ends. (Treating it as a wall
+  instead split the lane into two branches and created false junctions: 5
+  on 744 recorded images with persons, 0 with the "not seen" approach.)
+- **Line memory** (`line_hold` 4 s): for persons the detector misses, the
+  line masks of the last 4 s are moved into the current view with the
+  odometry, and line pieces missing now are filled in.
+- **Trimming the stored path** (`line_clear` 0.1 m): a stored path that
+  comes closer than 0.1 m to a line seen now is cut before that point, so a
+  wrong path once stored is not driven to its end.
+- **Plausibility check** (`max_dev` 0.25 m over the first 1.2 m), only while
+  a detected person hides part of the view: a new path that deviates more
+  from the stored one is rejected.
 
 `detect` loads `models/yellow_lines_unet.pt` from the package source folder
 (`YELLOW_LINE_UNET_DIR`, default `~/Documents/Auto/ros2_ws/src/yellow_line_unet`)
@@ -598,6 +633,8 @@ logic has not yet been evaluated in the full Gazebo simulation** (see 8.).
 - [ ] Update outdated comments in `yellow_line_unet` that mention the conda
   environment `unet` (now `.venv`) and the default path in `common.py`
   (another developer's machine).
+- [ ] The topic table of the `yellow_line_unet` README does not list the
+  input `/person_detector/detections` (occlusion).
 
 **Deliverables**
 
