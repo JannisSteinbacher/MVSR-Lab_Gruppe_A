@@ -39,3 +39,6 @@ src/dl_autonomous_driving/models/*.pt
 
 # ROS-Bags (Kameraaufnahmen, groß)
 rosbag*/
+
+# Presentation (kept locally, not versioned)
+Presentation/*.pptx
