@@ -353,8 +353,8 @@ of the lane through that gap. Four measures (details in the
 
 `detect` loads `models/yellow_lines_unet.pt` from the package source folder
 (`YELLOW_LINE_UNET_DIR`, default `~/Documents/Auto/ros2_ws/src/yellow_line_unet`)
-and falls back to the installed copy. The training scripts and data are not
-part of the repository any more; only the trained weights are.
+and falls back to the installed copy. The training data and the `collect`,
+`relabel` and `train` scripts are in the same package.
 
 ### 6.2 Person detection and distance (`person_detector`)
 
@@ -627,8 +627,7 @@ logic has not yet been evaluated in the full Gazebo simulation** (see 8.).
 **Clean-up before submission** (unused code is penalised)
 
 - [x] Unused prototypes removed (2026-12-20): `src/yolo_detector`,
-  `kantenerkennung`, `kreise.py`, `test_trajektorie.py`, the U-Net training
-  scripts and data, the standalone `map_of_dynamics` node, the stairs tools
+  `kantenerkennung`, `kreise.py`, `test_trajektorie.py`, the standalone `map_of_dynamics` node, the stairs tools
   and datasets.
 - [ ] Update outdated comments in `yellow_line_unet` that mention the conda
   environment `unet` (now `.venv`) and the default path in `common.py`

@@ -12,7 +12,8 @@ setup(
         ('share/' + package_name + '/models', ['models/yellow_lines_unet.pt']),
         ('share/' + package_name + '/launch', ['launch/spur_folgen.launch.py']),
         # Plain scripts with '#!/usr/bin/env python3' so the active conda env is used.
-        ('lib/' + package_name, ['scripts/detect', 'scripts/spur_folgen']),
+        ('lib/' + package_name, ['scripts/collect', 'scripts/train', 'scripts/detect', 'scripts/relabel',
+                                   'scripts/spur_folgen']),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
