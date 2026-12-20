@@ -1,4 +1,0 @@
-#!/usr/bin/env python3
-from yolo_detector.detect_node import main
-
-main()

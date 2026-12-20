@@ -1,0 +1,183 @@
+# Parameters of person_stop (crossing logic). Map of dynamics, tracker and
+# camera: config/map_of_dynamics.yaml (loaded first by the launch file).
+#
+# Reference numbers from the warehouse world and the robot:
+#   crossing walker ("Pendlerin"): x = -1.5, y -2.5 .. -6.0 at 1.35 m/s,
+#     pauses 5.4 s at y = -6.0 and 1.4 s at y = -2.5 (12 s cycle);
+#   looping walker ("Rundgang"): 4 m square at 1.0 m/s, 18 s per round;
+#   robot at most 0.22 m/s, camera 60 deg, ~7 detections/s.
+person_stop:
+  ros__parameters:
+    odom_topic: /odom
+    # Planned path of the lane follower (odom frame). Older than
+    # path_timeout s: the arc of the current command is used instead (the
+    # lane follower's timer stalls up to ~0.65 s).
+    path_topic: /lane/path
+    path_timeout: 1.0
+    # cmd_in_topic / cmd_out_topic are set by autonomous_driving.launch.py.
+
+    stop:
+      # Speed limit and acceleration (m/s, m/s^2), as the lane follower.
+      v_max: 0.22
+      accel: 0.5
+      # ANFAHREN: full speed, the last slow_distance m before the stop point
+      # at approach_speed.
+      approach_speed: 0.12
+      slow_distance: 1.0
+      # A person crossing the path this far ahead (m, plus watch_distance)
+      # or a learned crossing there starts ANFAHREN.
+      detect_distance: 3.0
+      # Burger collision box: 0.14 m long, centred 0.032 m behind base_link.
+      robot_front: 0.038
+      robot_rear: 0.102
+      # Stop points: robot front this far (m) before the walker's line.
+      # hold_distance: start point across (0.25 m person radius + 0.3 m
+      # clearance). From there the robot needs ~5.4 s + learned extra until
+      # its rear has left the zone; the crossing walker's long gap is ~8.4 s.
+      # watch_distance: while learning. 0.5 m (not 1.2 m): on a curve before
+      # the crossing the robot is still turned away from it and the camera
+      # does not see the walker's line at all (Gazebo, junction with the
+      # back-and-forth walker); closer, the robot already points at it. The
+      # camera (0.46 m from the line, 30 deg half view, edge_factor 0.9)
+      # sees ~0.24 m to both sides there, 0.22 m at the stop tolerance
+      # (view_half_width 0.2 m), a pass at 1.35 m/s is in ~7 images at
+      # 20 images/s. Scenario sim:
+      # walker back and forth crossed after 26-35 s instead of 41-50 s,
+      # closest approach 0.28 m (robot standing, she passes in front).
+      hold_distance: 0.55
+      watch_distance: 0.5
+      stop_tolerance: 0.03
+      # A crossing farther than this (m) from the path is not on it.
+      on_path_tolerance: 0.5
+      # Emergency stop: a person predicted within corridor_length m ahead of
+      # the robot front within corridor_horizon s; released after
+      # release_delay s without one.
+      corridor_length: 0.6
+      corridor_horizon: 0.8
+      release_delay: 0.3
+      # No detection message for this long (s): stop. Gazebo sometimes
+      # delivers no camera frame for more than 1 s.
+      detection_timeout: 3.0
+      # Walking at more than this angle (deg) to the path is crossing it.
+      crossing_angle: 45.0
+      # New person, velocity unknown: assumed to walk at this speed (m/s)
+      # straight to the path (emergency stop only).
+      approach_speed_person: 1.35
+      # Extra time (s) on top of the driving time across, until the first
+      # crossing has been measured (then: largest of the last 8 measured).
+      initial_extra: 0.5
+
+    gap:
+      # Go if the person cannot be back before the robot is through plus
+      # time_buffer s (image-to-command delay, prediction error).
+      time_buffer: 0.5
+      # Gaps after a pass in one direction needed before they are trusted.
+      min_returns: 2
+      # Modes (see gap_check.py): VIEL ZEIT if every direction leaves at
+      # least spielraum_viel s of slack (WENIG -> VIEL only with hysterese s
+      # more); then the zone must be free bestaetigung_viel s before going.
+      spielraum_viel: 3.0
+      hysterese: 0.5
+      bestaetigung_viel: 1.0
+      # auto | viel | wenig: force a mode once a window is learned (trying out).
+      modus: auto
+      # Nobody passed for inactive_time s and nobody within near_radius m
+      # of the crossing: drive across.
+      inactive_time: 40.0
+      near_radius: 4.0
+      # New person, velocity unknown: may walk at this speed (m/s) towards
+      # the crossing.
+      approach_speed: 1.35
+
+    watch:
+      # Zone of a crossing: half_width m on both sides of the path (robot
+      # half width 0.09 + person radius 0.25 + 0.11 margin) and along it.
+      half_width: 0.45
+      # Passes count within pass_reach m of the crossing point along the
+      # path; passes closer than min_gap s are the same pass.
+      pass_reach: 1.0
+      min_gap: 0.5
+      # Gaps above max_gap s are no rhythm and not stored.
+      max_gap: 30.0
+      # Unbroken view: no detection message gap above max_frame_gap s and
+      # view_half_width m on both sides of the path in view.
+      max_frame_gap: 0.6
+      view_half_width: 0.2
+      # A pass needs a track detected at least pass_min_hits times, moving
+      # at least min_pass_speed m/s.
+      pass_min_hits: 2
+      min_pass_speed: 0.3
+      # Crossings closer than match_radius m are the same; dropped after
+      # forget_time s off the path. Gaps are looked up within gap_radius m.
+      match_radius: 0.75
+      forget_time: 10.0
+      gap_radius: 0.5
+      # Share of a pass's offset by which the crossing point moves onto the
+      # walker's line.
+      refine_rate: 0.5
+      # Takt-Regel: a gap measured with a break in the view counts if it is
+      # not longer than the shortest unbroken gap + takt_tolerance s (a pass
+      # missed in every break would have to fall into the break each round).
+      # Shorter ones always count: the real gap was at most that long.
+      takt_tolerance: 1.0
+      # Somebody seen within activity_radius m of a crossing point keeps it
+      # in use (no UNGENUTZT), also without a pass: e.g. somebody who walks
+      # into the zone and turns. Small: a phantom crossing (noisy first
+      # velocity) next to a real walker must still be released.
+      activity_radius: 0.75
+      # Handover: close in front of the camera (stop points 0.5/0.55 m) the
+      # person's feet are below the image and the detector loses her for
+      # up to ~0.45 s in the middle of the path (Gazebo recording, 20
+      # images/s); the tracker then starts a new track on the other side.
+      # A track lost at most handover_time s before, within handover_radius
+      # m, on the other side, is the same person: that is a pass.
+      handover_time: 0.7
+      handover_radius: 1.0
+
+    stretch:
+      # Gemeinsames Stück: path points whose map-of-dynamics cells (within
+      # radius m) were passed at least min_passes times (faded) by persons
+      # walking along the path (within along_angle deg, either way) in the
+      # last active_time s, or where a person walks along the path now.
+      # Runs of at least min_length m (gaps up to bridge m closed) are a
+      # stretch. A crossing walker crosses at > 45 deg and never counts; one
+      # walk along 1 m of lane is enough (the robot must not stop there the
+      # next time; min_passes 0.5: a single pass, also slightly faded).
+      # The lane follower's path (3.5 m) is extended straight by extend m:
+      # the square walker's side on the lane is 4 m long.
+      along_angle: 45.0
+      min_passes: 0.5
+      # A cell counts only if at least along_share of its passes went along
+      # the path: a crossing cell (the back-and-forth walker, 10 passes
+      # across) with one noisy velocity along the path is no stretch. A
+      # person walking along now counts after live_min_hits detections (the
+      # velocity of a new track is too noisy).
+      along_share: 0.5
+      live_min_hits: 5
+      radius: 0.3
+      min_length: 1.0
+      bridge: 0.5
+      active_time: 40.0
+      extend: 3.0
+      # While learning the rhythm the robot stops watch_distance m before
+      # the stretch (not stop.watch_distance 0.5 m): a person walking on it
+      # marks 0.5 m around her, so 0.5 m before it she would put the robot
+      # on the stretch; and it should see the stretch along, not one line.
+      watch_distance: 1.2
+      # The period ignores intervals shorter than min_period s (the same
+      # person turning or lingering in a cell).
+      min_period: 4.0
+      # Timetable: all cells passed in the last active_time s (any
+      # direction) within the zone on the robot's way to the end of the
+      # stretch, also the corner where the walker comes in from the side.
+      # Every expected pass of such a cell must be clearance m (zone half
+      # width 0.45 + 0.3) away from the robot's body along the path, within
+      # time_buffer s of it (rhythm jitter, latency).
+      clearance: 0.75
+      time_buffer: 1.0
+      # Windows are searched over one period in window_step s steps. With
+      # none at all, the robot asks to turn around after standing turn_wait
+      # s at the stop point, at most once per turn_again s.
+      window_step: 0.5
+      turn_wait: 2.0
+      turn_again: 30.0

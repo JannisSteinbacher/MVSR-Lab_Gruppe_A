@@ -5,7 +5,7 @@ Subscribes /yellow_lines/mask (mono8), /yellow_lines/overlay (bgr8), /odom,
 publishes /cmd_vel (geometry_msgs/TwistStamped), /lane/birdseye (bgr8 debug view) and
 /lane/path (nav_msgs/Path, Frame odom): der gespeicherte Weg ab dem Roboter, höchstens
 `path_publish_length` m (an Kreuzungen nach der Wahl inkl. gewähltem Ausgang). Leer, solange
-kein Weg gespeichert ist. person_stop (Modus st) plant darauf die Geschwindigkeit.
+kein Weg gespeichert ist. person_stop sucht darauf Kreuzungen mit Laufwegen von Personen.
   ros2 run yellow_line_unet spur_folgen
   ros2 run yellow_line_unet spur_folgen --ros-args -p drive:=false     # nur anschauen
   ros2 run yellow_line_unet spur_folgen --ros-args -p seed:=42         # Wahl reproduzierbar
@@ -52,6 +52,12 @@ Ablauf pro Kamerabild:
      Linienenden, dreht um 180° und folgt dann wieder der Spur. Steht er dabei mind.
      `wall_time` s still (kein Weg mehr, z.B. Querlinie oder Ecke), reicht der sichtbare Teil
      hinter den Enden. Solange eine Wand vermutet wird, werden keine Kreuzungen gespeichert.
+  5. Wegende: Steht der Roboter mind. `end_turn_time` s am Ende des gespeicherten Wegs und
+     kommt kein neuer Weg dazu (keine Wand erkannt, z.B. Ecke oder Linie endet unklar), dreht
+     er wie an einer Wand um 180° und folgt dann wieder der Spur.
+  6. Umdrehen auf Anfrage: person_stop meldet auf `turn_around_topic` (std_msgs/Bool),
+     dass ein gemeinsames Stück mit Personen voraus nie sicher befahrbar ist. In FOLGEN dreht
+     der Roboter dann wie an einer Wand um 180°.
 
 Fahren: eigener Thread (20 Hz), unabhängig von der Bildverarbeitung. Pure Pursuit auf dem
 geglätteten Weg, Krümmung tiefpassgefiltert, Beschleunigung begrenzt.
@@ -286,6 +292,7 @@ def main():
     from rclpy.executors import MultiThreadedExecutor
     from rclpy.node import Node
     from sensor_msgs.msg import Image
+    from std_msgs.msg import Bool
     from vision_msgs.msg import Detection2DArray
 
     class SpurFolgen(Node):
@@ -332,7 +339,8 @@ def main():
                                   look=p('wall_look', 2.0))    # dahinter so weit keine Linie (m)
             self.wall_time = p('wall_time', 1.0)          # mind. so lange (s) vermuten, dann WAND
             self.wall_stop = p('wall_stop', 0.3)          # so weit vor den Linienenden drehen (m)
-            # Weg für person_stop veröffentlichen (Planungslänge dort: 3 m)
+            self.end_turn_time = p('end_turn_time', 3.0)  # s am Wegende stehen, dann 180° (0: aus)
+            # Weg für person_stop veröffentlichen (Kreuzungen bis 3 m voraus + Haltepunkt)
             self.path_pub_len = p('path_publish_length', 3.5)   # m ab dem Roboter
 
             self.bridge = CvBridge()
@@ -354,6 +362,7 @@ def main():
             self.junc = None              # gespeicherte Kreuzung, siehe store_junction()
             self.wall = None              # gespeicherte Wand, siehe store_wall()
             self.wall_cand = None         # vermutete Wand, siehe update_wall()
+            self.end_since = None         # seit wann am Ende des gespeicherten Wegs
             self.k_filt = 0.0             # geglättete Krümmung
             self.v_cmd = 0.0              # zuletzt gesendete Geschwindigkeit
             self.lock = threading.Lock()  # Bild-Thread und Fahr-Thread
@@ -372,6 +381,8 @@ def main():
             self.create_subscription(Detection2DArray,
                                      p('detections_topic', '/person_detector/detections'),
                                      self.on_detections, 10, callback_group=g_img)
+            self.create_subscription(Bool, p('turn_around_topic', '/person_stop/turn_around'),
+                                     self.on_turn_around, 10, callback_group=g_drive)
             self.create_timer(0.05, self.on_timer, callback_group=g_drive)
             self.get_logger().info(f'Spurfolge bereit, drive={self.drive}, seed={seed}')
 
@@ -383,6 +394,11 @@ def main():
             if self.pose is not None:
                 self.odometer += math.hypot(pose[0] - self.pose[0], pose[1] - self.pose[1])
             self.pose = pose
+
+        def on_turn_around(self, msg):
+            with self.lock:
+                if msg.data and self.state == FOLLOW and self.pose is not None:
+                    self.start_turn('person_stop: gemeinsames Stück ohne Fenster')
 
         def on_detections(self, msg):
             boxes = [(d.bbox.center.position.x, d.bbox.center.position.y,
@@ -664,8 +680,32 @@ def main():
                 elif self.now() - self.last_mask > self.lost_timeout:
                     self.send(0.0, 0.0)                         # keine Masken mehr
                 else:
-                    self.follow_path()
+                    self.check_path_end(self.follow_path())
                 self.publish_path()
+
+        def check_path_end(self, rest):
+            """Am Ende des gespeicherten Wegs (rest: Reststrecke aus follow_path) mind.
+            end_turn_time s ohne neuen Weg: um 180° drehen wie an einer Wand (drive_wall,
+            Phase drehen). Nur wenn ein Weg gespeichert war, nicht beim Start ohne Weg."""
+            if self.end_turn_time <= 0.0 or self.path is None or rest > 0.1:
+                self.end_since = None
+                return
+            t = self.now()
+            if self.end_since is None:
+                self.end_since = t
+                return
+            if t - self.end_since < self.end_turn_time:
+                return
+            self.end_since = None
+            self.start_turn(f'Weg zu Ende, seit {self.end_turn_time:.1f} s kein neuer Weg')
+
+        def start_turn(self, why):
+            """Auf der Stelle um 180° drehen (drive_wall, Phase drehen), dann FOLGEN."""
+            self.wall = {'pos': np.array(self.pose[:2], dtype=float), 'phase': 'drehen',
+                         'yaw': self.pose[2] + math.pi}
+            self.wall_cand, self.hist, self.end_since = None, [], None
+            self.get_logger().info(f'{why}: drehe um 180°')
+            self.set_state(WALL)
 
         def publish_path(self):
             """Gespeicherten Weg ab dem Roboter (path_i) bis path_pub_len m als nav_msgs/Path

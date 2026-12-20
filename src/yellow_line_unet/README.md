@@ -4,7 +4,7 @@ Dieses Paket lässt den TurtleBot3 zwischen den gelben Bodenlinien der Lagerhall
 Es enthält zwei Teile:
 
 1. **Linienerkennung:** Ein U-Net segmentiert im Kamerabild die gelben Linien und die
-   gelb-braunen Säulen. Die Trainingsdaten werden automatisch über eine Farbschwelle
+   gelb-braunen Säulen. Die Trainingsdaten wurden automatisch über eine Farbschwelle
    beschriftet.
 2. **Spurfolge:** Die Maske wird in eine Draufsicht in Metern umgerechnet. In der freien
    Fläche zwischen den Linien wird die Mittelachse (das „Skelett“) berechnet. Der Roboter
@@ -25,9 +25,7 @@ Diese README beschreibt die komplette Logik. Installation und Gesamtsystem stehe
 7. [Starten](#7-starten)
 8. [Parameter](#8-parameter)
 9. [Topics](#9-topics)
-10. [Offline-Test ohne ROS](#10-offline-test-ohne-ros)
-11. [Nicht verwendeter Code (notused/)](#11-nicht-verwendeter-code-notused)
-12. [Grenzen](#12-grenzen)
+10. [Grenzen](#10-grenzen)
 
 ---
 
@@ -40,9 +38,9 @@ Diese README beschreibt die komplette Logik. Installation und Gesamtsystem stehe
 detect (U-Net, ResNet18)          Wahrscheinlichkeit je Pixel: Linie, Säule
         │  Schwelle 0.5, Säulen zählen als Linie
         ▼
-/yellow_lines/mask (mono8, 0/255) ──────────────────────────────┐
-        │                                                       │ (auch von person_at_stairs
-        ▼                                                       │  in dl_autonomous_driving genutzt)
+/yellow_lines/mask (mono8, 0/255)
+        │
+        ▼
 spur_folgen
   1. Draufsicht (100 px/m, 2,5 m × 3 m)
   2. skelett.find_way: Skelett der freien Fläche → Weg bis zur ersten Kreuzung + Ausgänge
@@ -62,19 +60,16 @@ nur weiter, wenn keine Person im Weg ist.
 
 | Datei | Aufgabe |
 |---|---|
-| [yellow_line_unet/common.py](yellow_line_unet/common.py) | Gemeinsame Pfade, Netzgröße, HSV-Bereiche, Modell, Vorverarbeitung, Säulen-Logik |
-| [yellow_line_unet/collect_node.py](yellow_line_unet/collect_node.py) | Node `collect`: Kamerabilder + automatische Labels speichern |
-| [yellow_line_unet/relabel.py](yellow_line_unet/relabel.py) | `relabel`: Labels nach Änderung der HSV-Bereiche neu erzeugen |
-| [yellow_line_unet/train.py](yellow_line_unet/train.py) | `train`: U-Net trainieren |
+| [yellow_line_unet/common.py](yellow_line_unet/common.py) | Modellpfad, Netzgröße, Modell, Vorverarbeitung, Säulen-Logik |
 | [yellow_line_unet/detect_node.py](yellow_line_unet/detect_node.py) | Node `detect`: Live-Segmentierung |
 | [yellow_line_unet/skelett.py](yellow_line_unet/skelett.py) | Wegsuche: Skelett, Graph, Kreuzungen (ohne ROS) |
 | [yellow_line_unet/spur_folgen.py](yellow_line_unet/spur_folgen.py) | Node `spur_folgen`: Draufsicht, Sackgasse, Zustandsautomat, Pure Pursuit |
 | [launch/spur_folgen.launch.py](launch/spur_folgen.launch.py) | Startet `detect` + `spur_folgen` mit allen Parametern |
-| [test_trajektorie.py](test_trajektorie.py) | Offline-Test der Wegsuche an gespeicherten Bildern |
-| `scripts/*` | Startskripte für `ros2 run` (siehe unten) |
+| `scripts/detect`, `scripts/spur_folgen` | Startskripte für `ros2 run` (siehe unten) |
 | `models/yellow_lines_unet.pt` | Trainiertes U-Net (2 Klassen) |
-| `data/` | Trainingsdaten: `images/`, `masks/`, `pillars/`, `test/` |
-| `notused/` | Frühere Prototypen, nicht Teil des Systems |
+
+Die Skripte zum Sammeln, Beschriften und Trainieren sowie die Trainingsdaten sind nicht
+mehr im Repository, nur das trainierte Modell. Wie es entstanden ist, steht in Abschnitt 3.
 
 **Warum `scripts/` statt Entry-Points:** Die Nodes werden als einfache Skripte mit
 `#!/usr/bin/env python3` installiert. Dadurch läuft jeder Node mit dem Python der gerade
@@ -87,11 +82,11 @@ aktiven Umgebung, in der PyTorch installiert ist, und nicht mit dem System-Pytho
 ### 3.1 Idee: automatische Labels aus einer Farbschwelle
 
 Bilder von Hand zu beschriften wäre sehr aufwendig. In der Simulation lassen sich die Linien
-aber über ihre Farbe gut finden. Deshalb erzeugt eine **HSV-Farbschwelle** die Labels, und
-das U-Net lernt daraus eine robustere Erkennung. Es lernt die Form der Linien mit und kommt
+aber über ihre Farbe gut finden. Deshalb hat eine **HSV-Farbschwelle** die Labels erzeugt, und
+das U-Net hat daraus eine robustere Erkennung gelernt. Es lernt die Form der Linien mit und kommt
 dadurch besser mit Schatten und ähnlich gefärbten Objekten zurecht.
 
-**HSV-Bereiche** ([common.py](yellow_line_unet/common.py)), in der Simulation gemessen:
+**HSV-Bereiche** für die Labels, in der Simulation gemessen:
 
 | Objekt | H (0–179) | S | V | Ergebnis |
 |---|---|---|---|---|
@@ -101,10 +96,11 @@ dadurch besser mit Schatten und ähnlich gefärbten Objekten zurecht.
 | Maschinensockel | 22–23 | | | fällt raus |
 | Kartons | ~19 | ~85–165 | | fällt raus |
 
-- **Linie:** `HSV_LOW = (24, 180, 60)` bis `HSV_HIGH = (27, 255, 255)`. Danach entfernt ein
-  Opening (3×3) einzelne Störpixel und ein Closing (3×3) schließt kleine Lücken.
-- **Säule:** `PILLAR_LOW = (17, 200, 40)` bis `PILLAR_HIGH = (21, 255, 255)`, Opening 5×5,
-  Closing 9×9. Flecken unter `PILLAR_MIN_AREA = 1500` px werden entfernt.
+- **Linie:** HSV (24, 180, 60) bis (27, 255, 255). Danach hat ein Opening (3×3) einzelne
+  Störpixel entfernt und ein Closing (3×3) kleine Lücken geschlossen.
+- **Säule:** HSV (17, 200, 40) bis (21, 255, 255), Opening 5×5, Closing 9×9. Flecken unter
+  `PILLAR_MIN_AREA = 1500` px wurden entfernt; dieselbe Grenze gilt im Betrieb
+  (`merge_pillars`).
 
 **Warum Säulen eine eigene Klasse sind:** Säulen verdecken Bodenlinien. Hinter einer Säule
 hätte die Linie eine Lücke, durch die die Wegsuche einen falschen Ausgang finden würde.
@@ -112,44 +108,13 @@ Deshalb zählen Säulen später immer als Wand (`merge_pillars`). Früher galt d
 im Bild eine Linie berührten. Das hing aber vom Blickwinkel ab: Beim Vorbeifahren wurde eine
 Säule plötzlich ignoriert, und der Weg sprang.
 
-### 3.2 Daten sammeln: `collect`
+### 3.2 Daten
 
-```bash
-ros2 run yellow_line_unet collect --ros-args -p interval:=0.5
-```
+Die Bilder wurden beim Fahren durch die Halle (per Teleop) alle 0,5 s aufgenommen und
+sofort mit der Farbschwelle beschriftet: Kamerabild, Linienmaske und Säulenmaske als PNG
+mit gleichem Namen (PNG, weil JPEG in den Masken Zwischenwerte erzeugen würde).
 
-Während der Roboter fährt (z. B. per Teleop), speichert der Node alle `interval` Sekunden:
-
-- `data/images/<zeitstempel>.png`: das Kamerabild
-- `data/masks/<zeitstempel>.png`: Linienmaske aus der HSV-Schwelle (0/255)
-- `data/pillars/<zeitstempel>.png`: Säulenmaske (0/255)
-
-Alle drei Dateien haben denselben Namen, darüber findet `train` die Paare. Es wird PNG
-benutzt, weil JPEG in den Masken Zwischenwerte erzeugen würde. Mit `min_yellow_pixels`
-lassen sich Bilder mit zu wenig Gelb verwerfen (Standard 0 = alles speichern).
-
-**Speicherort:** Daten und Modell liegen im **Quellordner** des Pakets, nicht im
-`install/`-Ordner, damit sie ein `colcon build` überleben. Der Pfad kommt aus der
-Umgebungsvariable `YELLOW_LINE_UNET_DIR`. Ist sie nicht gesetzt, gilt ein fest eingetragener
-Standardpfad in `common.py`.
-
-### 3.3 Labels neu erzeugen: `relabel`
-
-```bash
-ros2 run yellow_line_unet relabel                              # Linien- und Säulen-Labels
-ros2 run yellow_line_unet relabel --nur-saeulen                # nur data/pillars
-ros2 run yellow_line_unet relabel --nur-saeulen --with-test    # zusätzlich data/test
-```
-
-Nach einer Änderung der HSV-Bereiche bekommen alle gespeicherten Bilder neue Labels, ohne
-dass man neu aufnehmen muss. Braucht weder ROS noch die Simulation.
-
-### 3.4 Training: `train`
-
-```bash
-ros2 run yellow_line_unet train --epochs 30
-ros2 run yellow_line_unet train --with-test    # data/test zusätzlich zum Training verwenden
-```
+### 3.3 Training
 
 | Punkt | Umsetzung |
 |---|---|
@@ -168,9 +133,7 @@ Geometrische Augmentationen werden auf Bild und Masken gemeinsam angewendet, dam
 deckungsgleich bleiben. Farbänderungen wirken nur auf das Bild. Masken werden mit
 `INTER_NEAREST` skaliert, damit keine Zwischenwerte entstehen.
 
-`albumentations` wird nur für das Training gebraucht (siehe Haupt-README, Abschnitt 4).
-
-### 3.5 Live-Erkennung: `detect`
+### 3.4 Live-Erkennung: `detect`
 
 Pro Kamerabild:
 
@@ -187,8 +150,8 @@ Pro Kamerabild:
    - `/yellow_lines/camera_info`: die CameraInfo unverändert weitergeleitet, damit RViz
      die Ausgaben als Kamerabild anzeigen kann
 
-Das Modell wird zuerst im Quellordner gesucht (frisch trainiert), sonst im
-`install/share`-Ordner. Ältere Modelle mit nur einer Klasse laufen weiter, dann ohne
+Das Modell wird zuerst im Quellordner gesucht (`YELLOW_LINE_UNET_DIR`, Standard
+`~/Documents/Auto/ros2_ws/src/yellow_line_unet`), sonst im `install/share`-Ordner. Ältere Modelle mit nur einer Klasse laufen weiter, dann ohne
 Säulen (`model_classes` liest die Anzahl Klassen aus den Gewichten).
 
 ---
@@ -706,7 +669,7 @@ Beschreibung aufgeführt. Wird dort ein Standardwert geändert, gilt der Wert au
 
 | Topic | Typ | Richtung | Node |
 |---|---|---|---|
-| `/camera/image_raw` | `sensor_msgs/Image` | ein | detect, collect |
+| `/camera/image_raw` | `sensor_msgs/Image` | ein | detect |
 | `/camera/camera_info` | `sensor_msgs/CameraInfo` | ein | detect |
 | `/yellow_lines/mask` | `sensor_msgs/Image` (mono8) | aus → ein | detect → spur_folgen |
 | `/yellow_lines/overlay` | `sensor_msgs/Image` (bgr8) | aus → ein | detect → spur_folgen |
@@ -715,32 +678,7 @@ Beschreibung aufgeführt. Wird dort ein Standardwert geändert, gilt der Wert au
 | `/cmd_vel` | `geometry_msgs/TwistStamped` | aus | spur_folgen |
 | `/lane/birdseye` | `sensor_msgs/Image` (bgr8) | aus | spur_folgen |
 
-## 10. Offline-Test ohne ROS
-
-[test_trajektorie.py](test_trajektorie.py) führt die Wegsuche an gespeicherten Bildern aus,
-genau wie `spur_folgen`. Links: Kamerabild mit Maske und zurückprojiziertem Weg. Rechts: die
-Draufsicht wie in `/lane/birdseye`.
-
-```bash
-python3 test_trajektorie.py                                 # data/test/images mit data/test/masks
-python3 test_trajektorie.py data/images/1794420028122.png   # ein Bild
-python3 test_trajektorie.py data/images --source hsv        # Maske per HSV-Schwelle
-python3 test_trajektorie.py data/images --source unet       # Maske vom U-Net
-python3 test_trajektorie.py data/images --out /tmp/ergebnis # Bilder speichern statt Fenster
-```
-
-Tasten: Leertaste/n/→ weiter, b/← zurück, s speichern, q/Esc beenden. Kamera- und
-Draufsicht-Parameter lassen sich wie im Node einstellen (`--cam-height`, `--x-max`, …).
-
-## 11. Nicht verwendeter Code (notused/)
-
-| Datei | Was es war |
-|---|---|
-| `notused/kreise.py` | erster Prototyp der Mittelachse: dem Grat der Distanztransformation Schritt für Schritt folgen. Abgelöst durch `skelett.py` |
-| `notused/kantenerkennung.py` | Canny-Kanten + Hough-Linien auf der U-Net-Maske |
-| `notused/models/*.pt` | ältere U-Net-Modelle (u. a. nur mit Linienklasse) |
-
-## 12. Grenzen
+## 10. Grenzen
 
 - **Nur Simulation getestet.** Die HSV-Labels und das Training beruhen auf Gazebo-Bildern.
 - **Viele Regeln mit festen Werten** in `find_way`. Jede behebt einen beobachteten Fehler
