@@ -8,7 +8,7 @@ set -eo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VENV_DIR="${REPO_DIR}/.venv"
-MODELS_DIR="${REPO_DIR}/dl_autonomous_driving/models"
+MODELS_DIR="${REPO_DIR}/src/dl_autonomous_driving/models"
 YOLO_WEIGHTS="yolo11s.pt"
 ULTRALYTICS_VERSION="8.4.215"
 

@@ -13,7 +13,7 @@ Ohne spawn_x/spawn_y bleibt er, wo er ist (Standard-Spawn: robot_x/robot_y im Wa
 
 Die Standardwerte unten sind dieselben wie in spur_folgen.py bzw. detect_node.py.
 Wird dort ein Standardwert geändert, hier mitändern, sonst gilt der Wert von hier.
-Mit der conda-Umgebung "unet" starten (detect braucht PyTorch).
+In der Umgebung mit PyTorch starten (source setup_env.sh), detect braucht es.
 """
 import math
 
@@ -74,6 +74,7 @@ SPUR_FOLGEN = {
     'wall_look': (2.0, float, 'Hinter den Enden so weit keine Linie, > Spurbreite (m)'),
     'wall_time': (1.0, float, 'Mind. so lange (s) vermuten, dann gilt es als Wand'),
     'wall_stop': (0.3, float, 'So weit vor den Linienenden um 180° drehen (m)'),
+    'end_turn_time': (3.0, float, 'So lange (s) am Wegende ohne neuen Weg, dann 180° drehen; 0 = aus'),
     # Topics (Maske/Overlay kommen fest von detect)
     'odom_topic': ('/odom', str, 'Odometrie-Topic'),
 }

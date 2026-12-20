@@ -11,7 +11,6 @@ install(
 install(
   PROGRAMS
     scripts/linear_marker_mover.py
-    scripts/nav2_go_to.py
   DESTINATION lib/${PROJECT_NAME}
 )
 

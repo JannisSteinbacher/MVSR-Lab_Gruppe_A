@@ -25,9 +25,7 @@ Diese README beschreibt die komplette Logik. Installation und Gesamtsystem stehe
 7. [Starten](#7-starten)
 8. [Parameter](#8-parameter)
 9. [Topics](#9-topics)
-10. [Offline-Test ohne ROS](#10-offline-test-ohne-ros)
-11. [Nicht verwendeter Code (notused/)](#11-nicht-verwendeter-code-notused)
-12. [Grenzen](#12-grenzen)
+10. [Grenzen](#10-grenzen)
 
 ---
 
@@ -40,9 +38,9 @@ Diese README beschreibt die komplette Logik. Installation und Gesamtsystem stehe
 detect (U-Net, ResNet18)          Wahrscheinlichkeit je Pixel: Linie, Säule
         │  Schwelle 0.5, Säulen zählen als Linie
         ▼
-/yellow_lines/mask (mono8, 0/255) ──────────────────────────────┐
-        │                                                       │ (auch von person_at_stairs
-        ▼                                                       │  in dl_autonomous_driving genutzt)
+/yellow_lines/mask (mono8, 0/255)
+        │
+        ▼
 spur_folgen
   1. Draufsicht (100 px/m, 2,5 m × 3 m)
   2. skelett.find_way: Skelett der freien Fläche → Weg bis zur ersten Kreuzung + Ausgänge
@@ -70,11 +68,9 @@ nur weiter, wenn keine Person im Weg ist.
 | [yellow_line_unet/skelett.py](yellow_line_unet/skelett.py) | Wegsuche: Skelett, Graph, Kreuzungen (ohne ROS) |
 | [yellow_line_unet/spur_folgen.py](yellow_line_unet/spur_folgen.py) | Node `spur_folgen`: Draufsicht, Sackgasse, Zustandsautomat, Pure Pursuit |
 | [launch/spur_folgen.launch.py](launch/spur_folgen.launch.py) | Startet `detect` + `spur_folgen` mit allen Parametern |
-| [test_trajektorie.py](test_trajektorie.py) | Offline-Test der Wegsuche an gespeicherten Bildern |
 | `scripts/*` | Startskripte für `ros2 run` (siehe unten) |
 | `models/yellow_lines_unet.pt` | Trainiertes U-Net (2 Klassen) |
 | `data/` | Trainingsdaten: `images/`, `masks/`, `pillars/`, `test/` |
-| `notused/` | Frühere Prototypen, nicht Teil des Systems |
 
 **Warum `scripts/` statt Entry-Points:** Die Nodes werden als einfache Skripte mit
 `#!/usr/bin/env python3` installiert. Dadurch läuft jeder Node mit dem Python der gerade
@@ -168,7 +164,8 @@ Geometrische Augmentationen werden auf Bild und Masken gemeinsam angewendet, dam
 deckungsgleich bleiben. Farbänderungen wirken nur auf das Bild. Masken werden mit
 `INTER_NEAREST` skaliert, damit keine Zwischenwerte entstehen.
 
-`albumentations` wird nur für das Training gebraucht (siehe Haupt-README, Abschnitt 4).
+`albumentations` wird nur für das Training gebraucht und von `install.sh` nicht installiert
+(`pip install albumentations` in der `.venv`).
 
 ### 3.5 Live-Erkennung: `detect`
 
@@ -715,32 +712,7 @@ Beschreibung aufgeführt. Wird dort ein Standardwert geändert, gilt der Wert au
 | `/cmd_vel` | `geometry_msgs/TwistStamped` | aus | spur_folgen |
 | `/lane/birdseye` | `sensor_msgs/Image` (bgr8) | aus | spur_folgen |
 
-## 10. Offline-Test ohne ROS
-
-[test_trajektorie.py](test_trajektorie.py) führt die Wegsuche an gespeicherten Bildern aus,
-genau wie `spur_folgen`. Links: Kamerabild mit Maske und zurückprojiziertem Weg. Rechts: die
-Draufsicht wie in `/lane/birdseye`.
-
-```bash
-python3 test_trajektorie.py                                 # data/test/images mit data/test/masks
-python3 test_trajektorie.py data/images/1794420028122.png   # ein Bild
-python3 test_trajektorie.py data/images --source hsv        # Maske per HSV-Schwelle
-python3 test_trajektorie.py data/images --source unet       # Maske vom U-Net
-python3 test_trajektorie.py data/images --out /tmp/ergebnis # Bilder speichern statt Fenster
-```
-
-Tasten: Leertaste/n/→ weiter, b/← zurück, s speichern, q/Esc beenden. Kamera- und
-Draufsicht-Parameter lassen sich wie im Node einstellen (`--cam-height`, `--x-max`, …).
-
-## 11. Nicht verwendeter Code (notused/)
-
-| Datei | Was es war |
-|---|---|
-| `notused/kreise.py` | erster Prototyp der Mittelachse: dem Grat der Distanztransformation Schritt für Schritt folgen. Abgelöst durch `skelett.py` |
-| `notused/kantenerkennung.py` | Canny-Kanten + Hough-Linien auf der U-Net-Maske |
-| `notused/models/*.pt` | ältere U-Net-Modelle (u. a. nur mit Linienklasse) |
-
-## 12. Grenzen
+## 10. Grenzen
 
 - **Nur Simulation getestet.** Die HSV-Labels und das Training beruhen auf Gazebo-Bildern.
 - **Viele Regeln mit festen Werten** in `find_way`. Jede behebt einen beobachteten Fehler
