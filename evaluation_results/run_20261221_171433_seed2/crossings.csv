@@ -1,0 +1,9 @@
+time_s,waited_s,reason,duration_s,min_gap_m,emergency_stop
+18.34,3.57,Stück frei (Takt 17.7 s),21.85,0.262,True
+101.96,2.9,Lücke nach links: 6.9 s >= 6.7 s,5.66,1.172,False
+185.94,4.59,Lücke nach rechts: 7.0 s >= 6.3 s,5.78,1.221,False
+320.36,26.86,Lücke nach rechts: 16.0 s >= 7.3 s,7.78,0.914,True
+342.85,1.16,Stück frei (Takt 16.4 s),15.53,0.956,True
+363.9,0.06,"schon im Übergang, fahre rüber",13.16,0.274,True
+392.78,0.08,Lücke nach links: 15.6 s >= 6.1 s,5.47,0.424,False
+510.16,7.32,Lücke nach links: 6.7 s >= 6.2 s,5.61,1.387,False

@@ -1,0 +1,26 @@
+time_s,event,x,y,detail
+0.0,start,8.469,4.0,
+17.46,emergency_stop,5.445,4.128,Notstopp: Person 2 vor dem Roboter
+18.86,emergency_stop,5.361,4.132,Notstopp: Person 2 vor dem Roboter
+48.74,collision_moving,3.235,0.279,"warehouse_walker, robot 0.22 m/s, FAHREN"
+97.0,emergency_stop,-0.392,-4.187,Notstopp: Person 10 vor dem Roboter
+101.02,emergency_stop,-0.773,-4.188,Notstopp: Person 11 vor dem Roboter
+168.86,emergency_stop,-3.518,-4.179,Notstopp: Person 32 vor dem Roboter
+172.9,emergency_stop,-3.11,-4.177,Notstopp: Person 32 vor dem Roboter
+181.07,emergency_stop,-2.426,-4.175,Notstopp: Person 36 vor dem Roboter
+185.12,emergency_stop,-2.338,-4.175,Notstopp: Person 37 vor dem Roboter
+300.46,emergency_stop,3.233,-1.209,Notstopp: Person 48 vor dem Roboter
+303.3,emergency_stop,3.231,-1.105,Notstopp: Person 51 vor dem Roboter
+318.57,emergency_stop,3.231,-1.105,Notstopp: Person 54 vor dem Roboter
+321.38,emergency_stop,3.228,-0.798,Notstopp: Person 59 vor dem Roboter
+321.91,emergency_stop,3.228,-0.791,Notstopp: Person 62 vor dem Roboter
+342.13,emergency_stop,3.214,2.605,Notstopp: Person 65 vor dem Roboter
+343.1,emergency_stop,3.214,2.632,Notstopp: Person 65 vor dem Roboter
+361.63,emergency_stop,4.63,4.359,Notstopp: Person 68 vor dem Roboter
+375.47,emergency_stop,3.41,3.037,Notstopp: Person 73 vor dem Roboter
+375.99,emergency_stop,3.409,3.03,Notstopp: Person 73 vor dem Roboter
+390.74,emergency_stop,3.238,0.742,Notstopp: Person 78 vor dem Roboter
+493.08,emergency_stop,0.153,-4.216,Notstopp: Person 83 vor dem Roboter
+496.9,emergency_stop,-0.24,-4.206,Notstopp: Person 83 vor dem Roboter
+505.14,emergency_stop,-0.791,-4.199,Notstopp: Person 84 vor dem Roboter
+509.26,emergency_stop,-0.791,-4.199,Notstopp: Person 86 vor dem Roboter
