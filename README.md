@@ -100,9 +100,17 @@ MVSR-Lab/
 │   │   │   └── person_detection.launch.py     simulation + person detector
 │   │   └── models/                       YOLO weights (downloaded by install.sh)
 │   ├── driving_evaluation/           measures runs (true pose, for evaluation only)
+│   │   ├── driving_evaluation/
+│   │   │   ├── evaluator_node.py         node: records one run, writes the result files
+│   │   │   ├── metrics.py                distances, contacts, crossings, course, success criteria
+│   │   │   ├── ground_truth.py           true walker positions and yellow lines from the world files
+│   │   │   └── summary.py                table over all runs, runs.csv
+│   │   ├── config/evaluation.yaml        success criteria and course
+│   │   └── launch/evaluate.launch.py     full system + evaluator
 │   ├── warehouse_world/              provided simulation (Gazebo world, TurtleBot3 + camera)
 │   └── yellow_line_unet/             U-Net line segmentation + lane following (ament_python)
 │       └── models/yellow_lines_unet.pt    trained U-Net
+├── evaluation_results/               measured runs, one folder per run, and runs.csv (5.3)
 ├── Presentation/                     project presentation (pptx) and its images
 ├── install.sh                        one-shot installation + build
 ├── setup_env.sh                      environment for every new terminal
@@ -303,14 +311,27 @@ Useful topics: `/person_stop/stop` (true while stopped), `/person_stop/state`,
 
 ### 5.3 Measuring runs
 
+The package `driving_evaluation` has two scripts:
+
+| Script | Purpose |
+| --- | --- |
+| `evaluator` | measures one run; started by `evaluate.launch.py` together with the full system |
+| `summary` | prints a table of all measured runs and rewrites `runs.csv` |
+
+**Measure a run.** Start it from the repository root, so that the results
+land in `evaluation_results/`:
+
 ```bash
 ros2 launch driving_evaluation evaluate.launch.py seed:=1
+ros2 launch driving_evaluation evaluate.launch.py seed:=2 rviz:=false   # next run
 ```
 
-This starts the full system (5.1), measures one run and stops everything
-when the course is completed or after `duration` seconds of simulation time.
-Ctrl+C also saves the run. Every argument of 5.1 works here too; additional
-ones:
+This starts the full system (5.1). The measurement begins when the robot
+first moves. It ends when the course is completed or after `duration` seconds
+of simulation time; then everything is stopped. Ctrl+C also saves the run, but
+it then counts as not successful (`ended_early`).
+
+Every argument of 5.1 works here too; additional or different ones:
 
 | Argument | Default | Meaning |
 | --- | --- | --- |
@@ -319,21 +340,66 @@ ones:
 | `output_dir` | `evaluation_results` | results folder, relative to the current folder |
 | `evaluation_file` | `config/evaluation.yaml` | success criteria and course |
 
-Each run gets its own folder with `summary.json` (all numbers), `trace.csv`
-(10 Hz), `events.csv`, `crossings.csv` and `encounters.csv`. `runs.csv` has
-one row per run. Table over all runs:
-
-```bash
-ros2 run driving_evaluation summary
-```
-
 Only one Gazebo may run at a time; the launch refuses to start next to
 another one (`pkill -f "gz sim"` closes a leftover server).
 
-The package `driving_evaluation` reads the true robot pose from Gazebo, for
-measuring only: it publishes nothing, so the pose cannot reach the driving
-nodes. The walkers' positions are computed from their scripts in
-`warehouse.world`, the yellow lines are read from the warehouse mesh.
+**Compare the runs.**
+
+```bash
+ros2 run driving_evaluation summary                    # evaluation_results/
+ros2 run driving_evaluation summary path/to/results    # another folder
+```
+
+The table has one row per run. Below it are the success rate with its 95 %
+confidence interval, the smallest distance to a person and the total number
+of collisions, crossings and touched lines. To compare two variants, give each
+its own folder, e.g. `output_dir:=evaluation_results/v_max_015 v_max:=0.15`,
+and call `summary` for each folder.
+
+**Success criteria.** A run is successful if none of these apply; those that
+do are listed under `failed`:
+
+| `failed` | Meaning |
+| --- | --- |
+| `never_started` | the robot never moved |
+| `ended_early` | stopped with Ctrl+C, or the simulation was lost |
+| `course_not_completed` | less than `min_coverage` (100 %) of the course driven |
+| `person_touched` | the robot touched a person, moving or standing |
+| `line_touched` | the robot's outline touched a yellow line |
+| `stood_too_long` | stood still for longer than `max_standstill` (120 s) |
+| `moved_by_hand` | the robot's position jumped |
+
+The limits and the sections of the course are in
+[evaluation.yaml](src/driving_evaluation/config/evaluation.yaml). After
+changing it, run `colcon build` or pass the file with `evaluation_file:=`.
+
+**Result files.** Each run gets a folder `run_<date>_<time>_seed<seed>/`:
+
+| File | Content |
+| --- | --- |
+| `summary.json` | all numbers of the run and the git version it was made with |
+| `trace.csv` | 10 Hz: true pose, speed, state and reason of `person_stop`, distance to each walker and to the lines, lane offset |
+| `events.csv` | time and place of collisions, touched lines and emergency stops |
+| `crossings.csv` | every crossing: waiting time, reason to go, duration, smallest distance to a person |
+| `encounters.csv` | every time a walker came closer than 1.5 m: smallest distance, robot speed and state at that moment |
+
+`runs.csv` in the results folder has the numbers of `summary.json`, one row
+per run. The most important ones:
+
+| Number | Meaning |
+| --- | --- |
+| `course_coverage` | driven share of the course; per section in `section_coverage` (`summary.json` only) |
+| `min_person_gap_m` | smallest distance between the robot's outline and a person's body (radius 0.25 m); 0 is a contact |
+| `collisions_robot_moving`, `collisions_robot_standing` | contacts while the robot drove / stood (below 0.02 m/s) |
+| `mean_wait_s`, `max_wait_s` | standing time before a crossing |
+| `emergency_stops` | number of emergency stops |
+| `line_touches`, `min_line_clearance_m` | touched lines, smallest distance to a line |
+| `lane_offset_rms_m`, `lane_offset_max_m` | distance from the lane centre, on straight lanes only |
+
+The evaluator reads the true robot pose from Gazebo, for measuring only: it
+publishes nothing, so the pose cannot reach the driving nodes. The walkers'
+positions are computed from their scripts in `warehouse.world`, the yellow
+lines are read from the warehouse mesh.
 
 ## 6. How it works
 
@@ -631,8 +697,14 @@ robot stands at the watch point and the person passes in front of it.
 | detector silent | – | stops within 3 s |
 
 The earlier stop logic (STOP/DRIVE corridor, ST speed planner, stairs
-special case) and its Gazebo evaluation were removed on 2026-12-19. **The new
-logic has not yet been evaluated in the full Gazebo simulation** (see 8.).
+special case) and its Gazebo evaluation were removed on 2026-12-19.
+
+**Full Gazebo simulation**, measured with `driving_evaluation` (5.3). The
+first four runs, all with seed 1, are in
+[evaluation_results/](evaluation_results/). **None of them is successful
+yet**: the only run over the full 600 s covered 87 % of the course, touched a
+person once and stood still for up to 143 s; the other three were stopped
+early, one of them after two contacts while the robot stood. More seeds and full-length runs are still open (see 8.).
 
 ## 8. Further work
 
