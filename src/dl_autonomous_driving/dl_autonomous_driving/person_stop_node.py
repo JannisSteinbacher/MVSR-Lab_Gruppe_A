@@ -75,9 +75,14 @@ MARKER_PERIOD_S = 0.2
 CMD_TIMEOUT_S = 0.5
 # Below this lane speed (m/s) the robot turns on the spot: no scaling.
 MIN_LANE_SPEED = 0.02
+# ... if it turns at least this fast (rad/s); the lane follower's slowest
+# turn is 0.15 rad/s.
+MIN_TURN_RATE = 0.1
 # Path used for the decisions (m) and its sampling (m).
 PATH_LENGTH = 4.5
 PATH_STEP = 0.05
+# Less path than this left (m): the robot is at the end of it.
+PATH_END = 0.15
 # After asking to turn around, turning on the spot passes for this long (s).
 TURN_PASS_S = 10.0
 # Recent image-to-decision delays kept for the latency estimate.
@@ -269,6 +274,23 @@ class PersonStopNode(Node):
             path = arc_path(max(linear, 0.05), angular, 3.0, PATH_STEP)
         return path
 
+    def _at_path_end(self, now: float, pose: Optional[Pose2D]) -> bool:
+        """
+        Tell whether the lane follower is about to finish its path.
+
+        Such a rest is too short for resample_path(); the command arc used
+        instead goes 3 m on, over walkways the robot does not drive to.
+        """
+        if pose is None or self._lane_path is None \
+                or len(self._lane_path) < 2 \
+                or now - self._lane_path_time >= self._path_timeout:
+            return False
+        points = to_local(pose, self._lane_path)
+        points = points[int(np.argmin(np.hypot(*points.T))):]
+        rest = float(np.hypot(*points[0])) \
+            + float(np.hypot(*np.diff(points, axis=0).T).sum())
+        return rest < PATH_END
+
     def _tracks(self, now: float) -> List[TrackView]:
         tracker = self.world.tracker
         out = []
@@ -291,19 +313,26 @@ class PersonStopNode(Node):
         latency = max(self._latencies) if self._latencies else 0.3
         alive = now - self._last_detection \
             <= self.fsm.config.detection_timeout
+        linear, angular = self._lane_command(now)
+        on_spot = abs(linear) <= MIN_LANE_SPEED
         out = self.fsm.step(now, pose, self._path(now, pose), PATH_STEP,
                             self._tracks(now), self.world.mod, self._v_now,
-                            latency, alive)
+                            latency, alive,
+                            (on_spot and abs(angular) >= MIN_TURN_RATE)
+                            or self._at_path_end(now, pose))
         self._out = out
-        linear, angular = self._lane_command(now)
         if out.turn_around:
             self._turn_pub.publish(Bool(data=True))
             self._turning_until = now + TURN_PASS_S
             self.get_logger().info(f'Bitte umdrehen: {out.reason}')
-        if (out.v_cap <= 0.0 and now < self._turning_until
-                and abs(linear) <= MIN_LANE_SPEED
-                and out.stopped_by != 'Detektor'):
-            linear = 0.0    # lane follower turns around on the spot
+        turning = on_spot and (
+            not out.stopped_by or (now < self._turning_until
+                                   and out.stopped_by != 'Detektor'))
+        if out.v_cap <= 0.0 and turning:
+            # The lane follower turns on the spot. That is no driving, also
+            # allowed while waiting (not in an emergency stop): blocked, it
+            # never finishes its turn and the robot stands there for good.
+            linear = 0.0
         elif out.v_cap <= 0.0:
             linear = angular = 0.0
         elif linear > out.v_cap and linear > MIN_LANE_SPEED:
@@ -419,7 +448,7 @@ class PersonStopNode(Node):
         mode = out.decision.mode if out.decision else ''
         lines = [f'{out.state}' + (f'  [{mode}]' if mode else ''),
                  out.reason,
-                 f'Zusatzzeit {self.fsm.timing.extra:.2f} s, Latenz '
+                 f'Zusatzzeit {self.fsm.timing.typical_extra:.2f} s, Latenz '
                  f'{max(self._latencies) if self._latencies else 0:.2f} s']
         image = draw_status(image, out.v_cap <= 0.0, lines)
         status = self._bridge.cv2_to_imgmsg(image, encoding='bgr8')

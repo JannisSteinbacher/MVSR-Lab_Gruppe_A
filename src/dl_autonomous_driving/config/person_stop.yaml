@@ -34,18 +34,16 @@ person_stop:
       # hold_distance: start point across (0.25 m person radius + 0.3 m
       # clearance). From there the robot needs ~5.4 s + learned extra until
       # its rear has left the zone; the crossing walker's long gap is ~8.4 s.
-      # watch_distance: while learning. 0.5 m (not 1.2 m): on a curve before
-      # the crossing the robot is still turned away from it and the camera
-      # does not see the walker's line at all (Gazebo, junction with the
-      # back-and-forth walker); closer, the robot already points at it. The
-      # camera (0.46 m from the line, 30 deg half view, edge_factor 0.9)
-      # sees ~0.24 m to both sides there, 0.22 m at the stop tolerance
-      # (view_half_width 0.2 m), a pass at 1.35 m/s is in ~7 images at
-      # 20 images/s. Scenario sim:
-      # walker back and forth crossed after 26-35 s instead of 41-50 s,
-      # closest approach 0.28 m (robot standing, she passes in front).
+      # watch_distance: while learning. At 0.5 m the camera saw only ~0.24 m
+      # to both sides and the legs up to ~0.4 m height: most passes were
+      # missed and the robot kept waiting (LERNEN 0/2). At 0.9 m (camera
+      # 0.86 m from the line, 30 deg half view, edge_factor 0.9) it sees
+      # ~0.45 m to both sides and the feet. Not 1.2 m: on a curve before the
+      # crossing the robot is still turned away from it and the camera does
+      # not see the walker's line at all (Gazebo, junction with the
+      # back-and-forth walker).
       hold_distance: 0.55
-      watch_distance: 0.5
+      watch_distance: 0.9
       stop_tolerance: 0.03
       # A crossing farther than this (m) from the path is not on it.
       on_path_tolerance: 0.5
@@ -64,8 +62,13 @@ person_stop:
       # straight to the path (emergency stop only).
       approach_speed_person: 1.35
       # Extra time (s) on top of the driving time across, until the first
-      # crossing has been measured (then: largest of the last 8 measured).
+      # crossing has been measured (then: median of the last 8 measured,
+      # on a shared stretch the largest).
       initial_extra: 0.5
+      # The lane follower slows down in curves: v_max / (1 + curve_slowdown *
+      # |curvature|). Same value as `slowdown` of spur_folgen. Without it the
+      # robot came ~3 s late through a corner (0.15 instead of 0.22 m/s).
+      curve_slowdown: 0.5
 
     gap:
       # Go if the person cannot be back before the robot is through plus

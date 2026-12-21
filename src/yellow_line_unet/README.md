@@ -38,7 +38,7 @@ Diese README beschreibt die komplette Logik. Installation und Gesamtsystem stehe
 detect (U-Net, ResNet18)          Wahrscheinlichkeit je Pixel: Linie, Säule
         │  Schwelle 0.5, Säulen zählen als Linie
         ▼
-/yellow_lines/mask (mono8, 0/255)
+/yellow_lines/mask (mono8, 0 / 200 Säule / 255 Linie)
         │
         ▼
 spur_folgen
@@ -178,7 +178,7 @@ Pro Kamerabild:
 5. `merge_pillars`: Säulenflecken ab 1500 px werden zur Linienmaske hinzugefügt
    (`np.maximum`).
 6. Veröffentlichen:
-   - `/yellow_lines/mask` (mono8): Linien + Säulen, 0/255
+   - `/yellow_lines/mask` (mono8): Linie 255, Säule 200 (`PILLAR_VALUE`), sonst 0
    - `/yellow_lines/overlay` (bgr8): Kamerabild, Linien **magenta**, verwendete Säulen
      **orange**, zu kleine Säulenflecken **grau**
    - `/yellow_lines/camera_info`: die CameraInfo unverändert weitergeleitet, damit RViz
@@ -218,7 +218,7 @@ Draufsicht ist jeder Pixel gleich groß, und alle Längen lassen sich in Metern 
 | Auflösung | 100 px/m (`px_per_m`) → Bild 250 × 300 px |
 | Koordinaten | `(row, col)`. Zeile 0 = 3,0 m (am weitesten vorne), letzte Zeile = 0,5 m |
 
-Die Maske wird mit `nearest=True` entzerrt, damit die Werte bei 0/255 bleiben, und dann mit
+Die Maske wird mit `nearest=True` entzerrt, damit die Werte bei 0/200/255 bleiben, und dann mit
 `> 127` in bool umgewandelt.
 
 ### 4.3 Sichtbarer Bereich (`valid`)
@@ -483,6 +483,9 @@ verbreitert. Alte Bilder, die um mehr als 0,2 rad gedreht aufgenommen wurden, z�
 Geisterlinien). Grenzen: Gemerkt werden nur wirklich gesehene Linien. Steht eine Person
 länger als 4 s unerkannt auf der Linie, ist die Lücke wieder offen, und was hinter ihr nie
 zu sehen war, kann das Gedächtnis nicht füllen. `line_hold: 0` schaltet es ab.
+Säulen werden nicht gemerkt: Sie sind hoch, und ihre Fläche in der Draufsicht wandert beim
+Fahren mit dem Blickwinkel. Gemerkt läge sie quer über freiem Boden und verdeckte z.B. einen
+Ausgang der Kreuzung.
 
 **Gespeicherten Weg kürzen** (`trim_path`, `line_clear` = 0,1 m): Bei jedem Bild in FOLGEN
 und beim Anfahren einer Wand wird der gespeicherte Weg mit den jetzt sichtbaren Linien
@@ -538,9 +541,18 @@ Am Wegende (Sackgasse, nichts mehr zu sehen) hält der Roboter. Kommt länger al
 **Speichern** (`store_junction`): Mittelpunkt und Ausgänge in Odometrie-Koordinaten.
 Ab jetzt werden neu erkannte Wege verworfen.
 
-**Nachführen** (`refine_junction`): Beim Anfahren werden Lage des Mittelpunkts und Verlauf
-der Ausgänge aus der Nähe genauer nachgeführt, solange der Mittelpunkt noch mindestens 0,8 m
-voraus liegt. Neue Ausgänge kommen nicht dazu.
+**Nachführen** (`refine_junction`): Gespeichert wird eine Kreuzung oft, bevor alle Linien
+dahinter im Bild sind; ein Ausgang kann dann falsch sein oder fehlen. Beim Anfahren wird
+deshalb weiter abgeglichen:
+
+- Lage des Mittelpunkts und Verlauf der Ausgänge werden aus der Nähe genauer nachgeführt
+  (nächste Richtung, < 60°), solange er noch mindestens 0,8 m voraus liegt.
+- Ein neuer Ausgang kommt dazu, wenn er wie beim Speichern bestätigt ist (4 von 6 Bildern).
+- Ein Ausgang, der in 3 Bildern in Folge über eine sichtbare Linie führt, fällt weg. Bleibt
+  keiner übrig oder liegt eine Linie vor dem Mittelpunkt, wird die Kreuzung verworfen
+  (→ FOLGEN).
+
+Auch in KREUZUNG wird der gespeicherte Weg vor einer sichtbaren Linie gekürzt (`trim_path`).
 
 **Fahren** (`drive_junction`), in Phasen:
 

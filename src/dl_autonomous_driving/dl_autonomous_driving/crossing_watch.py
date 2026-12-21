@@ -179,8 +179,18 @@ class WatchedCrossing:
         # Bookkeeping of the decision (gap_check.py).
         self.mode = ''
         self.zone_clear_since = math.nan
+        # Recent times (s) the zone stayed free between two persons in it.
+        self.free_times: List[float] = []
         # No position updates while the robot drives across.
         self.frozen = False
+
+    def occupy(self, now: float, shortest: float, longest: float
+               ) -> None:
+        """Somebody is in the zone: note how long it was free before."""
+        free = now - self.zone_clear_since          # NaN: was not free
+        if shortest <= free <= longest:
+            self.free_times = (self.free_times + [free])[-PASS_MEMORY:]
+        self.zone_clear_since = math.nan
 
     def snap(self, point: np.ndarray, tangent: np.ndarray) -> None:
         """Put the crossing on the current path (nearest ``point``)."""
@@ -420,6 +430,8 @@ class CrossingWatcher:
                 for direction, gaps in drop.unsure.items():
                     keep.unsure[direction] = (keep.unsure.get(
                         direction, []) + gaps)[-PASS_MEMORY:]
+                keep.free_times = (keep.free_times
+                                   + drop.free_times)[-PASS_MEMORY:]
                 keep.frozen = keep.frozen or drop.frozen
                 dropped[drop] = keep
         self.crossings = [c for c in self.crossings if c not in dropped]

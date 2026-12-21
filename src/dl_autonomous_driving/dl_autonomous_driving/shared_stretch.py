@@ -29,7 +29,7 @@ overdue cell may be passed any moment, unless the round it was due in has
 already passed the stretch without it (a cell passed once by chance), and
 intervals below min_period s are the same person turning in a cell. The
 robot may start now if, for every expected pass, its body (moving as
-RobotTiming predicts) is at least clearance m away along the path within
+RobotTiming predicts, slower in curves: drive_effort()) is at least clearance m away along the path within
 time_buffer s of that pass, until its rear has left the stretch. If no
 start within one period works, there is no window (KEIN FENSTER): the robot
 can never get through, e.g. a 4 m stretch that the robot needs 24 s for
@@ -41,8 +41,9 @@ from dataclasses import dataclass, field
 import math
 from typing import Any, List, Optional, Sequence, Tuple
 
-from dl_autonomous_driving.gap_check import (KEIN, LERNEN, RobotTiming,
-                                             TrackView, WENIG)
+from dl_autonomous_driving.gap_check import (drive_effort, from_effort,
+                                             KEIN, LERNEN, RobotTiming,
+                                             to_effort, TrackView, WENIG)
 from dl_autonomous_driving.map_of_dynamics import (BIN_ANGLES, Cell,
                                                    MapOfDynamics)
 import numpy as np
@@ -83,6 +84,9 @@ class Stretch:
     # (arc length, cell) passed recently anywhere on the robot's way from
     # its position to the end of the stretch (the timetable).
     timetable: List[Tuple[float, Cell]] = field(default_factory=list)
+    # Path spacing (m) and effort per path point (gap_check.drive_effort).
+    step: float = 0.05
+    effort: np.ndarray = field(default_factory=lambda: np.zeros(1))
 
 
 @dataclass(frozen=True)
@@ -113,9 +117,15 @@ def _along(heading: float, angle: float, config: StretchConfig) -> bool:
 
 def find_stretches(path: np.ndarray, step: float, mod: MapOfDynamics,
                    tracks: Sequence[TrackView], now: float,
-                   half_width: float, config: StretchConfig
+                   half_width: float, config: StretchConfig,
+                   slowdown: float = 0.0,
+                   robot_path: Optional[np.ndarray] = None
                    ) -> List[Stretch]:
-    """Shared stretches on ``path`` (odom frame, spacing ``step`` m)."""
+    """
+    Shared stretches on ``path`` (odom frame, spacing ``step`` m).
+
+    ``robot_path``: the same path in the robot frame (for the driving time).
+    """
     if len(path) < 3:
         return []
     tangent = np.gradient(path, axis=0)
@@ -163,6 +173,8 @@ def find_stretches(path: np.ndarray, step: float, mod: MapOfDynamics,
         if 1 < idx[k + 1] - idx[k] <= bridge + 1:
             marked[idx[k]:idx[k + 1]] = True
     out = []
+    effort = drive_effort(path if robot_path is None else robot_path, step,
+                          slowdown)
     i = 0
     while i < len(path):
         if not marked[i]:
@@ -183,7 +195,7 @@ def find_stretches(path: np.ndarray, step: float, mod: MapOfDynamics,
                     table[key] = (s, cell)
             out.append(Stretch(i * step, j * step, path[i].copy(),
                                path[j].copy(), cells, on,
-                               list(table.values())))
+                               list(table.values()), step, effort))
         i = j + 1
     return out
 
@@ -222,7 +234,16 @@ def conflict(stretch: Stretch, now: float, delay: float, front: float,
     (front + rear). Returns why it does not work, or None.
     """
     out_at = stretch.s1 + half_width + length          # front, rear is off
-    t_out = delay + timing.time(max(out_at - front, 0.0),
+    front_effort = to_effort(stretch.effort, stretch.step, front)
+
+    def front_after(t: float) -> float:
+        """Arc length of the robot front t s after the start."""
+        return from_effort(stretch.effort, stretch.step, front_effort
+                           + float(travel(t, start, timing)))
+
+    start = v0 if delay <= 0.0 else 0.0
+    t_out = delay + timing.time(max(to_effort(
+        stretch.effort, stretch.step, out_at) - front_effort, 0.0),
                                 v0 if delay <= 0.0 else 0.0) \
         + config.time_buffer
     latest = max((cell.last_pass for _, cell in stretch.cells),
@@ -243,9 +264,8 @@ def conflict(stretch: Stretch, now: float, delay: float, front: float,
             if hi < 0.0:
                 # Expected before the robot starts: it waits in front.
                 continue
-            start = v0 if delay <= 0.0 else 0.0
-            rear = front + float(travel(lo, start, timing)) - length
-            head = front + float(travel(hi, start, timing))
+            rear = front_after(lo) - length
+            head = front_after(hi)
             if rear - config.clearance <= s_k <= head + config.clearance:
                 return f'Person bei {s_k:.1f} m in {when - now:.1f} s'
     return None

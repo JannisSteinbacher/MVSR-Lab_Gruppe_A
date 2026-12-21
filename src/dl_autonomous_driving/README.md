@@ -174,12 +174,27 @@ Bildrate und die mittlere Rechenzeit geloggt.
 Steht der Roboter schon in der Zone (eine Person wurde spät gesehen), bleibt er nicht auf der
 Laufline stehen, sondern fährt rüber, sobald der Notstopp es zulässt.
 
+**Nie auf einem anderen Laufweg warten** (`_free_stop`): Liegt der Stopppunkt auf einem
+anderen Laufweg (Zellen der Karte, die mind. zweimal begangen wurden, z.B. an der Ecke des
+Rundgangs), hält der Roboter schon davor. Steht er bereits darauf, fährt er weiter. Dreht er
+unterwegs um, wird der Rückweg neu geprüft.
+
+**Wegende und Drehen auf der Stelle:** Dreht sich die Spurfolge auf der Stelle oder ist ihr Weg
+nur noch 15 cm lang (vor einer Wand), entscheidet der Roboter nichts über Übergänge, nur der
+Notstopp gilt; danach wird neu geprüft. Ein Übergang hinter dem Wegende zählt nicht. Sonst
+wartet der Roboter kurz vor dem Umdrehen auf eine Laufline, zu der er gar nicht fährt, und die
+Spurfolge kommt nie zum Drehen. Auch beim Warten darf er sich auf der Stelle drehen, außer bei
+Notstopp oder stummem Detektor.
+
+**Übergang ohne gelernte Lücke:** An einer Ecke sieht die Kamera die Person oft im Übergang,
+aber nie über die ganze Laufline, und es wird keine Lücke gelernt. Dann entscheidet, wie lange
+der Übergang zwischen zwei Besuchen frei war (kürzeste von mind. 2 Zeiten).
+
 **Zwei Stopppunkte** (Abstand Roboterfront zur Laufline):
 
-- **Beobachtungspunkt** (`watch_distance` 0,5 m), solange die Kreuzung gelernt wird. Die
-  Kamera sieht dort etwa ±0,29 m um den Weg. Die Laufline liegt am unteren Bildrand
-  (Füße nicht im Bild, Entfernung auf 0,5 m begrenzt); YOLO sieht die Person nur in
-  wenigen Bildern je Durchgang, die Übergabe (4.4) verbindet die Spuren. Früher waren es 1,2 m. In Gazebo lag vor einer Kreuzung
+- **Beobachtungspunkt** (`watch_distance` 0,9 m), solange die Kreuzung gelernt wird. Die
+  Kamera sieht dort etwa ±0,5 m um den Weg, und die Füße sind im Bild. Bei 0,5 m verpasste
+  sie die meisten Durchgänge, und der Roboter blieb im LERNEN hängen. Früher waren es 1,2 m. In Gazebo lag vor einer Kreuzung
   aber eine Kurve der Spur: Der Roboter stand dort noch schräg, die Laufline lag
   außerhalb des Bilds, und er wartete für immer auf den ersten Durchgang. Näher dran
   zeigt er schon auf die Kreuzung.
@@ -256,10 +271,15 @@ T_rüber = Strecke / v_max + Beschleunigungsrampe + Zusatzzeit
 
 Die Strecke reicht bis das **Heck** die Zone (0,45 m hinter der Laufline) verlassen hat. Die
 **Zusatzzeit** wird bei jeder Überquerung gemessen (Startbefehl bis Heck aus der Zone, per
-Odometrie). Sie deckt ab, dass die Spurfolge in Kurven langsamer fährt und dass zwischen
-Befehl und Bewegung Zeit vergeht. Verwendet wird der größte der letzten 8 Werte; bis zur
-ersten Messung gilt `initial_extra` (0,5 s). Wird eine Überquerung durch einen Notstopp
-unterbrochen, zählt sie nicht.
+Odometrie). Sie deckt ab, dass zwischen Befehl und Bewegung Zeit vergeht. **Kurven** zählen
+als längere Strecke (`drive_effort`): Die Spurfolge fährt dort nur
+`v_max / (1 + curve_slowdown · |Krümmung|)`, gemessen 0,14–0,17 statt 0,22 m/s. Früher steckte
+das in der Zusatzzeit; nach zwei Überquerungen in einer Kurve war dann das knappe Fenster der
+Pendlerin um 0,1–0,3 s zu kurz, und der Roboter fuhr nie los. An Kreuzungen zählt der Median der
+letzten 8 Werte (ein Ausreißer aus einer Kurve würde sonst ein knappes Fenster dauerhaft
+sperren), auf gemeinsamen Stücken (4.9) der größte; bis zur ersten Messung gilt
+`initial_extra` (0,5 s). Wird eine Überquerung durch einen Notstopp unterbrochen, zählt
+sie nicht.
 
 Die **Bildverzögerung** steckt automatisch in der Rechnung: Durchgänge tragen den
 Zeitstempel des Kamerabilds, „seit dem Durchgang“ wird gegen die aktuelle Zeit gerechnet.
@@ -442,12 +462,12 @@ Abschnitte `mod` (Karte, Speicherdatei
 | | `approach_speed`, `slow_distance` | 0.12 m/s, 1.0 m |
 | | `detect_distance` | 3.0 m |
 | | `robot_front`, `robot_rear` | 0.038 m, 0.102 m |
-| | `hold_distance`, `watch_distance`, `stop_tolerance` | 0.55 m, 0.5 m, 0.03 m |
+| | `hold_distance`, `watch_distance`, `stop_tolerance` | 0.55 m, 0.9 m, 0.03 m |
 | | `on_path_tolerance` | 0.5 m |
 | | `corridor_length`, `corridor_horizon`, `release_delay` | 0.6 m, 0.8 s, 0.3 s |
 | | `detection_timeout` | 3.0 s |
 | | `crossing_angle`, `approach_speed_person` | 45°, 1.35 m/s |
-| | `initial_extra` | 0.5 s |
+| | `initial_extra`, `curve_slowdown` | 0.5 s, 0.5 |
 | `gap` | `time_buffer`, `min_returns` | 0.5 s, 2 |
 | | `spielraum_viel`, `hysterese`, `bestaetigung_viel` | 3.0 s, 0.5 s, 1.0 s |
 | | `modus` | `auto` |

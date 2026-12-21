@@ -19,7 +19,8 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data  # "best effort"-QoS wie beim Kamera-Publisher
 from sensor_msgs.msg import CameraInfo, Image
 
-from yellow_line_unet.common import MODEL_PATH, build_model, merge_pillars, model_classes, to_tensor
+from yellow_line_unet.common import (MODEL_PATH, PILLAR_VALUE, build_model, merge_pillars,
+                                     model_classes, to_tensor)
 
 
 class Detector(Node):
@@ -82,6 +83,7 @@ class Detector(Node):
             # Säulen zählen als Linie (siehe common.merge_pillars).
             pil = (cv2.resize(prob[1], size) > self.threshold).astype(np.uint8) * 255
             mask, touching = merge_pillars(mask, pil)
+            mask[(touching > 0) & ~lines] = PILLAR_VALUE   # von Linien unterscheidbar
 
         # Overlay: Linienpixel zu 40 % Original + 60 % Magenta (BGR 255,0,255) mischen.
         # Magenta, weil es sich deutlich von Gelb abhebt.

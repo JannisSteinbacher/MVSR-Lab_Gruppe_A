@@ -99,12 +99,14 @@ MVSR-Lab/
 │   │   │   ├── autonomous_driving.launch.py   full system
 │   │   │   └── person_detection.launch.py     simulation + person detector
 │   │   └── models/                       YOLO weights (downloaded by install.sh)
+│   ├── driving_evaluation/           measures runs (true pose, for evaluation only)
 │   ├── warehouse_world/              provided simulation (Gazebo world, TurtleBot3 + camera)
 │   └── yellow_line_unet/             U-Net line segmentation + lane following (ament_python)
 │       └── models/yellow_lines_unet.pt    trained U-Net
 ├── Presentation/                     project presentation (pptx) and its images
 ├── install.sh                        one-shot installation + build
 ├── setup_env.sh                      environment for every new terminal
+├── fastdds_shm.xml                   ROS transport buffer for camera images (set by setup_env.sh)
 └── requirements.txt                  Python packages for the virtual environment
 ```
 
@@ -299,6 +301,40 @@ Useful topics: `/person_stop/stop` (true while stopped), `/person_stop/state`,
 `/person_detector/debug_image`, `/yellow_lines/overlay`, `/lane/birdseye`
 (shown in RViz).
 
+### 5.3 Measuring runs
+
+```bash
+ros2 launch driving_evaluation evaluate.launch.py seed:=1
+```
+
+This starts the full system (5.1), measures one run and stops everything
+when the course is completed or after `duration` seconds of simulation time.
+Ctrl+C also saves the run. Every argument of 5.1 works here too; additional
+ones:
+
+| Argument | Default | Meaning |
+| --- | --- | --- |
+| `seed` | `1` | junction choices of the run |
+| `duration` | `600.0` | longest run (s of simulation time) |
+| `output_dir` | `evaluation_results` | results folder, relative to the current folder |
+| `evaluation_file` | `config/evaluation.yaml` | success criteria and course |
+
+Each run gets its own folder with `summary.json` (all numbers), `trace.csv`
+(10 Hz), `events.csv`, `crossings.csv` and `encounters.csv`. `runs.csv` has
+one row per run. Table over all runs:
+
+```bash
+ros2 run driving_evaluation summary
+```
+
+Only one Gazebo may run at a time; the launch refuses to start next to
+another one (`pkill -f "gz sim"` closes a leftover server).
+
+The package `driving_evaluation` reads the true robot pose from Gazebo, for
+measuring only: it publishes nothing, so the pose cannot reach the driving
+nodes. The walkers' positions are computed from their scripts in
+`warehouse.world`, the yellow lines are read from the warehouse mesh.
+
 ## 6. How it works
 
 ### 6.1 Lane following (`yellow_line_unet`)
@@ -451,9 +487,9 @@ go if remaining ≥ T_cross + 0.5 s
 
 `T_cross` is the robot's time until its rear has left the zone (±0.45 m
 around the walker's line), from distance, maximum speed and acceleration,
-plus an **extra time measured on every crossing** (largest of the last 8;
-0.5 s before the first). It covers slower driving in curves and the delay
-between command and motion. The robot also never starts while a person is
+plus an **extra time measured on every crossing** (median of the last 8,
+on shared stretches the largest; 0.5 s before the first). It covers the delay between command and motion.
+Curves count as a longer distance, since the lane follower slows down there. The robot also never starts while a person is
 in the zone or is predicted to enter it before the robot is across, and it
 goes without waiting for a learned gap if the person of the last pass is in
 view, beside the path, walking away, and could not be back in time even if
@@ -477,9 +513,9 @@ crosses right after a pass towards the 5.4 s pause. The square walker passes
 once every 18 s: `VIEL ZEIT`.
 
 **6. Two stop points.** While learning, the robot stops with its front
-0.5 m before the walker's line (watch point): there the camera sees about
-0.29 m to both sides of the path; the line is at the lower image edge, so
-passes rely on the handover between tracks (3.).
+0.9 m before the walker's line (watch point): there the camera sees about
+0.5 m to both sides of the path, and the feet are in the image. At 0.5 m it
+missed most passes and the robot kept waiting.
 It was 1.2 m before. In Gazebo, though, the lane curved before a crossing:
 the robot still pointed away, the walker's line was outside the image, and
 it waited forever for the first pass. Once a gap is learned, it stops

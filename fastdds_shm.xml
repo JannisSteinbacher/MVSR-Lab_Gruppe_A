@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Fast DDS transports for this project, loaded by setup_env.sh.
+     A camera image (640 x 480 x 3 = 920 KB) does not fit into the default
+     shared memory segment (~0.5 MB): about 80 % of the images were lost
+     between the ROS processes (detector 3 to 6 images/s instead of 20,
+     pauses up to 2 s). segment_size 16 MB holds about 17 images.
+     UDP is limited to this computer (127.0.0.1), all nodes run on it. -->
+<dds xmlns="http://www.eprosima.com">
+  <profiles>
+    <transport_descriptors>
+      <transport_descriptor>
+        <transport_id>shm_images</transport_id>
+        <type>SHM</type>
+        <segment_size>16777216</segment_size>
+        <maxMessageSize>2097152</maxMessageSize>
+      </transport_descriptor>
+      <transport_descriptor>
+        <transport_id>udp_local</transport_id>
+        <type>UDPv4</type>
+        <interfaceWhiteList>
+          <address>127.0.0.1</address>
+        </interfaceWhiteList>
+      </transport_descriptor>
+    </transport_descriptors>
+    <participant profile_name="mvsr_participant" is_default_profile="true">
+      <rtps>
+        <userTransports>
+          <transport_id>shm_images</transport_id>
+          <transport_id>udp_local</transport_id>
+        </userTransports>
+        <useBuiltinTransports>false</useBuiltinTransports>
+      </rtps>
+    </participant>
+  </profiles>
+</dds>

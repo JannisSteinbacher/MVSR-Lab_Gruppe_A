@@ -1,0 +1,26 @@
+# What counts as a successful run, and the course whose coverage is measured.
+
+criteria:
+  # Share of the course (by length) that must be driven.
+  min_coverage: 1.0
+  # Longest time (s) the robot may stand still. Learning a crossing takes a
+  # few walker cycles (12 s / 18 s); far beyond that it is stuck.
+  max_standstill: 120.0
+
+# Body radius of a walker (m), as in config/person_stop.yaml.
+person_radius: 0.25
+# An encounter lasts while a walker is closer to the robot than this (m).
+encounter_distance: 1.5
+
+# Centrelines of the lanes between the yellow lines (world frame, m). A point
+# of a section counts as driven once the robot was within reach of it.
+course:
+  reach: 0.6
+  sections:
+    upper_right: [[3.2, 4.2], [9.0, 4.2]]
+    right:       [[3.2, 4.2], [3.2, -4.2]]
+    lower_right: [[3.2, -4.2], [9.0, -4.2]]
+    lower_mid:   [[3.2, -4.2], [-3.4, -4.2]]
+    lower_left:  [[-3.4, -4.2], [-9.0, -4.2]]
+    left:        [[-3.4, -4.2], [-3.4, 4.2]]
+    upper_left:  [[-3.4, 4.2], [-9.0, 4.2]]

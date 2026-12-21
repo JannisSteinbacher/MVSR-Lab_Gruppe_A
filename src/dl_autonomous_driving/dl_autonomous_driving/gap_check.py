@@ -9,10 +9,15 @@ zone before the robot is through:
     go if remaining >= T_cross + time_buffer
 
 T_cross (RobotTiming): time from the start until the robot's rear has left
-the zone: distance / v_max + acceleration ramp + a learned extra. The extra
-is measured on every crossing (odometry: start command until rear past the
-zone) and covers the lane follower slowing down in curves and the time from
-command to motion; until the first crossing it is ``initial_extra``.
+the zone: distance / v_max + acceleration ramp + a learned extra. Curves
+count as longer distance (drive_effort: the lane follower slows down there).
+The extra is measured on every crossing (odometry: start command until rear
+past the zone) and covers the time from command to motion; until the first
+crossing it is ``initial_extra``. Here the median of the recent extras
+counts: one slow crossing elsewhere would otherwise close the window of a
+crossing with a short gap for good, as only crossing it brings new
+measurements. time_buffer covers the difference.
+On a shared stretch (shared_stretch.py) the largest one counts.
 
 Modes, per crossing, from the learned gaps (spielraum = slack):
 
@@ -35,6 +40,11 @@ only says whether to confirm and where to wait (watch or hold point). From
 VIEL to WENIG the mode changes at once (more cautious), back only with
 ``hysterese`` s more slack.
 
+Close to a corner of a walkway the camera may never see the walker pass the
+whole line, so no gap is learned, although she is seen in the zone every
+round. Then the times the zone stayed free between two visits decide: after
+min_returns of them the robot starts if the shortest one leaves enough time.
+
 Without anything learned the robot also starts if the person of the last
 pass is in view, walking away, and so far away that it cannot be back in
 time even if it turned round at once.
@@ -42,6 +52,7 @@ time even if it turned round at once.
 
 from dataclasses import dataclass, field
 import math
+from statistics import median
 from typing import Dict, List, Optional, Sequence
 
 from dl_autonomous_driving.crossing_watch import WatchedCrossing
@@ -58,8 +69,60 @@ READY_MODES = (VIEL, WENIG, UNGENUTZT)
 DIRECTION_NAMES = {1: 'nach links', -1: 'nach rechts'}
 # A track measured within this time (s) is "in view now".
 SEEN_NOW = 0.5
+# Zone free for less (s): the same person, lost for a moment. Longer than
+# LONGEST_FREE (s) is no rhythm (as watch.max_gap).
+SHORTEST_FREE = 1.0
+LONGEST_FREE = 30.0
+# Path starting at more than this (rad) to the side: turn on the spot first;
+# distance (m) at v_max that takes as long as turning by 1 rad (0.22 m/s,
+# 0.8 rad/s).
+TURN_ON_SPOT = math.radians(60.0)
+TURN_EFFORT = 0.275
 # Prediction step (s) for persons that may enter the zone.
 PREDICTION_STEP = 0.1
+
+
+def drive_effort(path: np.ndarray, step: float, slowdown: float
+                 ) -> np.ndarray:
+    """
+    Return per path point the distance (m) that takes as long at v_max.
+
+    The lane follower drives v_max / (1 + slowdown * |curvature|); its
+    curvature is that of the path over its lookahead (0.8 m). If the path
+    (robot frame) starts to the side or behind, the robot first turns on the
+    spot.
+    """
+    s = np.arange(len(path)) * step
+    if len(path) < 3:
+        return s
+    # Direction over 0.2 m (single points are noisy), turn over 0.8 m.
+    k = max(int(round(0.1 / step)), 1)
+    i = np.arange(len(path))
+    chord = path[np.minimum(i + k, len(path) - 1)] - path[np.maximum(i - k, 0)]
+    heading = np.unwrap(np.arctan2(chord[:, 1], chord[:, 0]))
+    w = max(int(round(0.4 / step)), 1)
+    a, b = np.maximum(i - w, 0), np.minimum(i + w, len(path) - 1)
+    curvature = np.abs(heading[b] - heading[a]) / ((b - a) * step)
+    slow = 1.0 + slowdown * curvature
+    effort = np.concatenate([[0.0], np.cumsum(
+        0.5 * (slow[1:] + slow[:-1]) * step)])
+    turn = abs(math.atan2(path[2, 1], path[2, 0]))
+    if turn > TURN_ON_SPOT:
+        effort[1:] += turn * TURN_EFFORT
+    return effort
+
+
+def to_effort(effort: np.ndarray, step: float, s: float) -> float:
+    """Arc length (m) -> effort (m); beyond the path ends straight."""
+    end = (len(effort) - 1) * step
+    return float(np.interp(s, np.arange(len(effort)) * step, effort)) \
+        + max(s - end, 0.0) + min(s, 0.0)
+
+
+def from_effort(effort: np.ndarray, step: float, value: float) -> float:
+    """Inverse of to_effort()."""
+    return float(np.interp(value, effort, np.arange(len(effort)) * step)) \
+        + max(value - float(effort[-1]), 0.0) + min(value, 0.0)
 
 
 @dataclass(frozen=True)
@@ -122,6 +185,13 @@ class RobotTiming:
             return self.initial_extra
         return max(0.0, max(self.samples))
 
+    @property
+    def typical_extra(self) -> float:
+        """Return the median recent extra time (s); initial_extra before."""
+        if not self.samples:
+            return self.initial_extra
+        return max(0.0, median(self.samples))
+
     def model(self, distance: float, v_now: float) -> float:
         """Return the driving time without the extra: cruise + ramp."""
         v0 = min(max(v_now, 0.0), self.v_max)
@@ -131,6 +201,10 @@ class RobotTiming:
     def time(self, distance: float, v_now: float) -> float:
         """Return how long (s) ``distance`` m take, starting at ``v_now``."""
         return self.model(distance, v_now) + self.extra
+
+    def typical_time(self, distance: float, v_now: float) -> float:
+        """Return time() with the median instead of the largest extra."""
+        return self.model(distance, v_now) + self.typical_extra
 
     def start(self, now: float, distance: float, v_now: float) -> None:
         """Start timing a crossing (distance until the rear is through)."""
@@ -195,10 +269,11 @@ def decide(crossing: WatchedCrossing, now: float,
     Decide whether the robot may start across ``crossing`` now.
 
     ``distance``: m the robot base must drive until its rear has left the
-    zone; ``hold_distance_total``: the same from the hold point.
+    zone; ``hold_distance_total``: the same from the hold point (both as
+    effort, see drive_effort()).
     """
-    need = timing.time(distance, v_now) + config.time_buffer
-    need_hold = timing.time(hold_distance_total, 0.0) + config.time_buffer
+    need = timing.typical_time(distance, v_now) + config.time_buffer
+    need_hold = timing.typical_time(hold_distance_total, 0.0) + config.time_buffer
     slack = spielraum(crossing, mod, now, need_hold, latency, half_width,
                       gap_radius, config.min_returns)
     seen = sorted(crossing.directions_seen | set(slack))
@@ -237,7 +312,7 @@ def decide(crossing: WatchedCrossing, now: float,
                                  'Übergang')
                 break
     if occupied is not None:
-        crossing.zone_clear_since = math.nan
+        crossing.occupy(now, SHORTEST_FREE, LONGEST_FREE)
         return no(f'Person {occupied.track_id} im Übergang')
     if math.isnan(crossing.zone_clear_since):
         crossing.zone_clear_since = now
@@ -254,8 +329,17 @@ def decide(crossing: WatchedCrossing, now: float,
                         f'seit {now - last:.0f} s kein Durchgang',
                         need=need, spielraum=slack)
 
+    # Free times of the zone (no gap learned, see module doc).
+    free_left = min(crossing.free_times) - (now - crossing.zone_clear_since) \
+        if len(crossing.free_times) >= config.min_returns else -math.inf
+    by_free_time = Decision(True, crossing.mode, 'Übergang noch '
+                            f'{free_left:.1f} s frei >= {need:.1f} s',
+                            remaining=free_left, need=need, spielraum=slack)
+
     lp = crossing.last_pass
     if lp is None:
+        if free_left >= need:
+            return by_free_time
         return no('warte auf den ersten Durchgang')
 
     # Person of the last pass in view and far enough away (no learning
@@ -283,6 +367,8 @@ def decide(crossing: WatchedCrossing, now: float,
     gaps = crossing.gaps(lp.direction, mod, gap_radius, now)
     name = DIRECTION_NAMES[lp.direction]
     if len(gaps) < config.min_returns:
+        if free_left >= need:
+            return by_free_time
         return no(f'lerne: {len(gaps)}/{config.min_returns} Lücken '
                   f'{name}')
     entry = half_width / crossing.walk_speed()

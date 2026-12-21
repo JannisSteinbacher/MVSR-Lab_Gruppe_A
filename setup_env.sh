@@ -10,4 +10,6 @@ source /opt/ros/jazzy/setup.bash
 source "${_REPO_DIR}/.venv/bin/activate"
 # shellcheck disable=SC1091
 source "${_REPO_DIR}/install/setup.bash"
+# Larger shared memory buffer, otherwise most camera images are lost.
+export FASTRTPS_DEFAULT_PROFILES_FILE="${_REPO_DIR}/fastdds_shm.xml"
 unset _REPO_DIR

@@ -37,11 +37,12 @@ Ablauf pro Kamerabild:
      Weg würde sonst nie ersetzt, weil der richtige neue meist kürzer ist.
   3. Wird dieselbe Kreuzung (>= 2 Ausgänge) in `confirm` der letzten `confirm_window`
      Bilder gesehen, werden Mittelpunkt und Ausgänge gespeichert -> KREUZUNG. Ab jetzt
-     werden neu erkannte Wege verworfen (nur Lage/Verlauf derselben Kreuzung wird beim
-     Anfahren genauer nachgeführt). Kurz vor dem Mittelpunkt (`choose_dist`) wird zufällig
-     ein Ausgang gewählt (gleich verteilt, bei 2 also 50/50) und im Bogen durch den
-     Mittelpunkt in ihn hineingefahren; nur bei sehr spitzen Ausgängen (> `turn_in_place`
-     Grad) hält der Roboter am Mittelpunkt und dreht auf der Stelle. Nach `exit_drive` m
+     werden neu erkannte Wege verworfen (nur dieselbe Kreuzung wird beim Anfahren genauer
+     nachgeführt: Lage, Verlauf, bestätigte neue Ausgänge; Ausgänge über eine jetzt
+     sichtbare Linie fallen weg, siehe refine_junction). Kurz vor dem Mittelpunkt
+     (`choose_dist`) wird zufällig ein Ausgang gewählt (gleich verteilt, bei 2 also 50/50)
+     und im Bogen durch den Mittelpunkt in ihn hineingefahren; nur bei sehr spitzen
+     Ausgängen (> `turn_in_place` Grad) hält der Roboter am Mittelpunkt und dreht auf der Stelle. Nach `exit_drive` m
      hinter dem Mittelpunkt: FOLGEN, ab dann zählen neue Wege wieder. Dieselbe Kreuzung
      wird danach erst wieder gespeichert, wenn der Roboter seitdem `revisit_dist` m gefahren
      ist (z.B. nach einer Sackgasse zurück), dann wird dort neu gewählt.
@@ -70,8 +71,10 @@ import cv2
 import numpy as np
 
 try:
+    from .common import PILLAR_VALUE
     from .skelett import _ahead, _length as path_length, draw_way, find_way, polyline
 except ImportError:                                        # als Einzeldatei gestartet
+    from common import PILLAR_VALUE
     from skelett import _ahead, _length as path_length, draw_way, find_way, polyline
 
 FOLLOW, JUNCTION, WALL = 'FOLGEN', 'KREUZUNG', 'WAND'
@@ -142,7 +145,9 @@ class LinienGedaechtnis:
     wird einmal direkt in die aktuelle Lage gebracht, nicht von Bild zu Bild weitergeschoben
     (das würde Rundungsfehler aufsummieren). Gemerkt werden nur wirklich gesehene Linien,
     keine ergänzten: Steht eine Person länger als `hold` s unerkannt auf der Linie, ist die
-    Lücke wieder offen.
+    Lücke wieder offen. Säulen werden nicht gemerkt: Sie sind hoch, ihre Fläche in der
+    Draufsicht wandert beim Fahren mit dem Blickwinkel. Gemerkt läge sie neben der Säule quer
+    über freien Boden und würde z.B. einen Ausgang der Kreuzung verdecken.
     """
 
     def __init__(self, view, cam_x, hold=4.0, gap=0.15, max_turn=0.2, every=0.1):
@@ -162,9 +167,10 @@ class LinienGedaechtnis:
         return cv2.getAffineTransform(px[:, ::-1].astype(np.float32),
                                       old[:, ::-1].astype(np.float32))
 
-    def fill(self, lines, pose, now):
-        """lines: Draufsicht bool (True = gelb). Rückgabe: Linien plus ergänzte Lücken
-        (bool) und nur die ergänzten Pixel (für das Debug-Bild)."""
+    def fill(self, lines, pose, now, pillars=None):
+        """lines: Draufsicht bool (True = gelb oder Säule), pillars: nur die Säulen (bool)
+        oder None. Rückgabe: lines plus ergänzte Lücken (bool) und nur die ergänzten Pixel
+        (für das Debug-Bild)."""
         v = self.v
         self.frames = [f for f in self.frames if now - f[0] <= self.hold]
         mem = np.zeros((v.bh, v.bw), np.uint8)
@@ -174,7 +180,8 @@ class LinienGedaechtnis:
             mem |= cv2.warpAffine(old, self._affine(pose, old_pose), (v.bw, v.bh),
                                   flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP)
         if not self.frames or now - self.frames[-1][0] >= self.every:
-            self.frames.append((now, pose, lines.astype(np.uint8)))
+            keep = lines if pillars is None else lines & ~pillars
+            self.frames.append((now, pose, keep.astype(np.uint8)))
         near = cv2.dilate(lines.astype(np.uint8), self.kernel) > 0
         added = (mem > 0) & ~near & v.valid
         return lines | added, added
@@ -461,18 +468,24 @@ def main():
             if self.view is None:
                 self.view = Draufsicht(mask.shape[1], mask.shape[0], **self.cam)
             v = self.view
-            lines = v.warp(mask, nearest=True) > 127
+            bird = v.warp(mask, nearest=True)
+            lines = bird > 127                                  # Linien und Säulen
+            pillars = bird == PILLAR_VALUE
+            # Abstand (px) zu den in diesem Bild gesehenen Bodenlinien, ohne Säulen/Gedächtnis
+            dt_seen = np.minimum(cv2.distanceTransform(
+                (~(lines & ~pillars)).astype(np.uint8), cv2.DIST_L2, 5), 10 * v.s)
             # Lücken in kurz vorher gesehenen Linien füllen (Person darauf, nicht erkannt).
             pose, added = self.pose, None
             if pose is not None and self.line_hold > 0:
                 if self.memory is None:
                     self.memory = LinienGedaechtnis(v, self.cam_x, self.line_hold)
-                lines, added = self.memory.fill(lines, pose, self.now())
+                lines, added = self.memory.fill(lines, pose, self.now(), pillars)
             occl = self.occlusion(mask.shape)
             # Hinter einer Person fehlt die Linie: dort ist nichts gesehen (wie außerhalb des
             # Bildes), sonst führt der Weg durch die Lücke aus der Spur.
             way = find_way(v, lines, self.min_radius, hidden=occl)
             wall = find_wall(v, lines, hidden=occl, **self.wall_args) if self.wall_on else None
+            seen = v.valid if occl is None else v.valid & ~occl
             n = int(self.smooth_m * v.s)                        # Weg und Ausgänge glätten
             way['path'] = smooth_path(way['path'], n)
             way['exits'] = [smooth_path(e, n) for e in way['exits']]
@@ -483,13 +496,16 @@ def main():
                 elif self.state in (FOLLOW, WALL):
                     # Gespeicherter Weg über eine jetzt sichtbare Linie: davor kürzen. In FOLGEN
                     # gewinnt dann der neue Weg, an der Wand wird vor der Linie gedreht.
-                    seen = v.valid if occl is None else v.valid & ~occl
                     self.trim_path(way['dt'], seen)
                     if self.state == FOLLOW and not (
                             self.wall_on and self.update_wall(wall, lines)):
                         self.update_follow(way, occl is not None)
                 elif self.state == JUNCTION:
-                    self.refine_junction(way)       # sonst wird der neue Weg verworfen
+                    self.refine_junction(way, dt_seen, seen)   # sonst neuen Weg verwerfen
+                    self.trim_path(dt_seen, seen)   # auch hier nie über eine sichtbare Linie
+                    if self.trimmed is not None and self.junc is not None and \
+                            self.junc['phase'] in ('anfahren', 'mitte'):
+                        self.forget_junction('Linie vor dem Mittelpunkt')   # nicht erreichbar
                 dbg = self.render_debug(way, wall, occl, added)
             img = self.bridge.cv2_to_imgmsg(dbg, 'bgr8')
             img.header = msg.header
@@ -526,6 +542,15 @@ def main():
                     return
                 self.path, self.path_i = new, 0
 
+        def near_line(self, pts, dt, seen):
+            """Indizes der Punkte (Odometrie), die im gesehenen Bereich näher als line_clear m
+            an einer Linie liegen (dt: Abstand zur Linie in px)."""
+            v = self.view
+            px = np.round(v.base_to_px(odom_to_base(pts, self.pose), self.cam_x)).astype(int)
+            inside = (px[:, 0] >= 0) & (px[:, 0] < v.bh) & (px[:, 1] >= 0) & (px[:, 1] < v.bw)
+            r, c = np.clip(px[:, 0], 0, v.bh - 1), np.clip(px[:, 1], 0, v.bw - 1)
+            return np.flatnonzero(inside & seen[r, c] & (dt[r, c] < self.line_clear * v.s))
+
         def trim_path(self, dt, seen):
             """Gespeicherten Weg vor der ersten Stelle abschneiden, an der er einer jetzt
             sichtbaren Linie näher als line_clear m kommt (dt: Abstand zur Linie in px aus
@@ -536,11 +561,8 @@ def main():
             self.trimmed = None
             if self.path is None or dt is None or len(self.path) - self.path_i < 2:
                 return
-            v, rest = self.view, self.path[self.path_i:]
-            px = np.round(v.base_to_px(odom_to_base(rest, self.pose), self.cam_x)).astype(int)
-            inside = (px[:, 0] >= 0) & (px[:, 0] < v.bh) & (px[:, 1] >= 0) & (px[:, 1] < v.bw)
-            r, c = np.clip(px[:, 0], 0, v.bh - 1), np.clip(px[:, 1], 0, v.bw - 1)
-            bad = np.flatnonzero(inside & seen[r, c] & (dt[r, c] < self.line_clear * v.s))
+            rest = self.path[self.path_i:]
+            bad = self.near_line(rest, dt, seen)
             if not len(bad):
                 return
             k = max(int(bad[0]), 1)
@@ -594,26 +616,68 @@ def main():
                     keep.append(e)
             return keep if len(keep) >= 2 else None
 
-        def refine_junction(self, way):
-            """Beim Anfahren Lage des gespeicherten Mittelpunkts und Verlauf der gespeicherten
-            Ausgänge nachführen (aus der Nähe genauer). Neue Ausgänge kommen nicht dazu."""
+        def refine_junction(self, way, dt_seen, seen):
+            """Beim Anfahren die gespeicherte Kreuzung mit dem abgleichen, was aus der Nähe
+            besser zu sehen ist. Gespeichert wird sie oft, bevor alle Linien dahinter im Bild
+            sind; dann kann ein Ausgang falsch sein oder fehlen.
+              - Mittelpunkt und Verlauf der Ausgänge nachführen (nächste Richtung, < 60°).
+              - Neue Ausgänge kommen dazu, wenn sie wie beim Speichern bestätigt sind.
+              - Ausgänge, die in 3 Bildern in Folge über eine sichtbare Linie führen, fallen
+                weg (dt_seen: Abstand zu den Linien in diesem Bild in px, seen: Gesehenes)."""
             j = self.junc
-            if j is None or j['phase'] != 'anfahren' or way['node'] is None:
+            if j is None or j['phase'] != 'anfahren':
                 return
-            node = self.to_odom(way['node'])[0]
-            if np.hypot(*(node - j['node'])) > 0.6 or \
-                    odom_to_base(node[None], self.pose)[0, 0] < 0.8:
-                return                                          # andere Kreuzung / schon zu nah
-            new = [self.to_odom(e) for e in way['exits']]
-            for k, e in enumerate(j['exits']):
-                m = [f for f in new if angle_diff(heading_along(f), heading_along(e)) < 0.5]
-                j['exits'][k] = m[0] if m else e + (node - j['node'])
-            j['node'] = node
-            self.path, self.path_i = np.vstack([self.to_odom(way['path']), node[None]]), 0
+            obs = None
+            if way['node'] is not None:
+                node = self.to_odom(way['node'])[0]
+                if np.hypot(*(node - j['node'])) <= 0.6 and \
+                        odom_to_base(node[None], self.pose)[0, 0] >= 0.8:
+                    obs = (node, [self.to_odom(e) for e in way['exits']])
+                # sonst: andere Kreuzung / schon zu nah
+            self.hist = (self.hist + [obs])[-self.window:]
+            if obs is not None:
+                node, new = obs
+
+                def diff(e, f):
+                    return angle_diff(heading_along(e), heading_along(f))
+                for k, e in enumerate(j['exits']):
+                    best = min(new, key=lambda f: diff(e, f))
+                    j['exits'][k] = best if diff(e, best) < math.radians(60) \
+                        else e + (node - j['node'])
+                for f in self.confirmed(obs) or []:
+                    if all(diff(e, f) >= math.radians(60) for e in j['exits']):
+                        j['exits'].append(f)
+                        j['bad'].append(0)
+                        self.log_exits('Neuer Ausgang an der Kreuzung', [f])
+                j['node'] = node
+                self.path, self.path_i = np.vstack([self.to_odom(way['path']), node[None]]), 0
+            j['bad'] = [n + 1 if len(self.near_line(e, dt_seen, seen)) else 0
+                        for n, e in zip(j['bad'], j['exits'])]
+            if max(j['bad']) >= 3:
+                self.log_exits('Ausgang führt über eine Linie, verworfen',
+                               [e for n, e in zip(j['bad'], j['exits']) if n >= 3])
+                keep = [k for k, n in enumerate(j['bad']) if n < 3]
+                j['exits'] = [j['exits'][k] for k in keep]
+                j['bad'] = [j['bad'][k] for k in keep]
+                if not keep:
+                    self.forget_junction('kein Ausgang übrig')
+
+        def log_exits(self, text, exits):
+            rel = ', '.join(
+                f'{math.degrees(angle_diff_signed(heading_along(e), self.pose[2])):+.0f}°'
+                for e in exits)
+            self.get_logger().info(f'{text} ({rel}, links positiv)')
+
+        def forget_junction(self, why):
+            """Gespeicherte Kreuzung war falsch: zurück zu FOLGEN, dort wird neu gesucht."""
+            self.get_logger().warn(f'Kreuzung verworfen: {why}')
+            self.junc, self.hist = None, []
+            self.set_state(FOLLOW)
 
         def store_junction(self, path, node, exits):
+            # bad: so viele Bilder in Folge führt der Ausgang über eine Linie
             self.junc = {'node': node, 'exits': exits, 'choice': None, 'phase': 'anfahren',
-                         'heading': None, 'start': None}
+                         'heading': None, 'start': None, 'bad': [0] * len(exits)}
             self.path, self.path_i = np.vstack([path, node[None]]), 0
             self.hist = []
             rel = ', '.join(
@@ -805,7 +869,7 @@ def main():
             if (j['start'] is not None and self.odometer - j['start'] >= self.exit_drive) \
                     or rest <= 0.0:
                 self.visited.append((j['node'], self.odometer))
-                self.junc = None
+                self.junc, self.hist = None, []
                 self.set_state(FOLLOW)
 
         def drive_wall(self):

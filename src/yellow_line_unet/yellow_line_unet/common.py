@@ -58,6 +58,9 @@ HSV_HIGH = (27, 255, 255)
 PILLAR_LOW = (17, 200, 40)
 PILLAR_HIGH = (21, 255, 255)
 PILLAR_MIN_AREA = 1500   # px im 640x480-Bild; kleinere Flecken sind keine Säule
+# Wert der Säulen in /yellow_lines/mask (Linie = 255). Beide zählen als Wand (> 127), aber
+# nur Linien liegen auf dem Boden: Säulen darf sich die Spurfolge nicht merken.
+PILLAR_VALUE = 200
 
 # ---------------------------------------------------------------------------
 # Normalisierung
