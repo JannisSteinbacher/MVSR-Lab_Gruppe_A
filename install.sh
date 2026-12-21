@@ -3,7 +3,7 @@
 # the ROS 2 workspace. Usage (from anywhere):  ./install.sh
 #
 # Prerequisites: Ubuntu 24.04 with ROS 2 Jazzy installed under /opt/ros/jazzy
-# (see src/warehouse_world/README.md, section 1) and OpenCV 4.12 for Python.
+# (README.md, section 4.1) and OpenCV 4.12 for Python (section 4.2).
 set -eo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

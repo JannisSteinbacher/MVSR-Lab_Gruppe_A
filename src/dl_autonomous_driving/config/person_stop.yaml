@@ -128,7 +128,7 @@ person_stop:
       # into the zone and turns. Small: a phantom crossing (noisy first
       # velocity) next to a real walker must still be released.
       activity_radius: 0.75
-      # Handover: close in front of the camera (stop points 0.5/0.55 m) the
+      # Handover: close in front of the camera (stop points 0.9/0.55 m) the
       # person's feet are below the image and the detector loses her for
       # up to ~0.45 s in the middle of the path (Gazebo recording, 20
       # images/s); the tracker then starts a new track on the other side.
@@ -163,9 +163,9 @@ person_stop:
       active_time: 40.0
       extend: 3.0
       # While learning the rhythm the robot stops watch_distance m before
-      # the stretch (not stop.watch_distance 0.5 m): a person walking on it
-      # marks 0.5 m around her, so 0.5 m before it she would put the robot
-      # on the stretch; and it should see the stretch along, not one line.
+      # the stretch, more than stop.watch_distance: a person walking on it
+      # marks 0.5 m around her and must not put the waiting robot on the
+      # stretch; and it should see the stretch along, not one line.
       watch_distance: 1.2
       # The period ignores intervals shorter than min_period s (the same
       # person turning or lingering in a cell).

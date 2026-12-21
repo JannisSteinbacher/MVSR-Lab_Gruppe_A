@@ -16,7 +16,8 @@
   <exec_depend>vision_msgs</exec_depend>
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
-  <!-- torch, segmentation-models-pytorch, albumentations come from the conda env "unet" -->
+  <!-- torch and segmentation-models-pytorch are installed into .venv by install.sh;
+       albumentations is only needed for training (see README.md, section 3.4) -->
 
   <export>
     <build_type>ament_python</build_type>

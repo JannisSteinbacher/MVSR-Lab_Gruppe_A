@@ -70,7 +70,7 @@ nur weiter, wenn keine Person im Weg ist.
 | [launch/spur_folgen.launch.py](launch/spur_folgen.launch.py) | Startet `detect` + `spur_folgen` mit allen Parametern |
 | `scripts/*` | Startskripte für `ros2 run` (siehe unten) |
 | `models/yellow_lines_unet.pt` | Trainiertes U-Net (2 Klassen) |
-| `data/` | Trainingsdaten: `images/`, `masks/`, `pillars/`, `test/` |
+| `data/` | Trainingsdaten: `images/` und `masks/` (219 Paare). `pillars/` erzeugt `relabel` (3.3), `test/` ist ein optionaler Ordner für weitere Bilder mit denselben Unterordnern |
 
 **Warum `scripts/` statt Entry-Points:** Die Nodes werden als einfache Skripte mit
 `#!/usr/bin/env python3` installiert. Dadurch läuft jeder Node mit dem Python der gerade
@@ -104,9 +104,9 @@ dadurch besser mit Schatten und ähnlich gefärbten Objekten zurecht.
 
 **Warum Säulen eine eigene Klasse sind:** Säulen verdecken Bodenlinien. Hinter einer Säule
 hätte die Linie eine Lücke, durch die die Wegsuche einen falschen Ausgang finden würde.
-Deshalb zählen Säulen später immer als Wand (`merge_pillars`). Früher galt das nur, wenn sie
-im Bild eine Linie berührten. Das hing aber vom Blickwinkel ab: Beim Vorbeifahren wurde eine
-Säule plötzlich ignoriert, und der Weg sprang.
+Deshalb zählen Säulen später immer als Wand (`merge_pillars`), auch wenn sie im Bild keine
+Linie berühren. Das hinge sonst vom Blickwinkel ab: Beim Vorbeifahren würde eine Säule
+plötzlich ignoriert, und der Weg spränge.
 
 ### 3.2 Daten sammeln: `collect`
 
@@ -126,8 +126,17 @@ lassen sich Bilder mit zu wenig Gelb verwerfen (Standard 0 = alles speichern).
 
 **Speicherort:** Daten und Modell liegen im **Quellordner** des Pakets, nicht im
 `install/`-Ordner, damit sie ein `colcon build` überleben. Der Pfad kommt aus der
-Umgebungsvariable `YELLOW_LINE_UNET_DIR`. Ist sie nicht gesetzt, gilt ein fest eingetragener
-Standardpfad in `common.py`.
+Umgebungsvariable `YELLOW_LINE_UNET_DIR`. **Vor `collect`, `relabel` und `train` im
+Hauptordner des Repositorys setzen**, sonst gilt ein fest eingetragener Standardpfad in
+`common.py`, der auf anderen Rechnern nicht passt:
+
+```bash
+source setup_env.sh
+export YELLOW_LINE_UNET_DIR="$PWD/src/yellow_line_unet"
+```
+
+Für den Betrieb (`detect`) ist das nicht nötig: Ohne Modell im Quellordner wird das beim
+`colcon build` installierte geladen.
 
 ### 3.3 Labels neu erzeugen: `relabel`
 
@@ -141,6 +150,20 @@ Nach einer Änderung der HSV-Bereiche bekommen alle gespeicherten Bilder neue La
 dass man neu aufnehmen muss. Braucht weder ROS noch die Simulation.
 
 ### 3.4 Training: `train`
+
+Das trainierte Modell liegt im Repository, für den Betrieb ist kein Training nötig. Zum
+Trainieren zuerst `YELLOW_LINE_UNET_DIR` setzen (3.2), `albumentations` installieren und die
+Säulen-Labels erzeugen:
+
+```bash
+pip install --no-deps albumentations==2.0.8 albucore==0.0.24 stringzilla==3.12.6 simsimd==6.5.16
+pip install pydantic
+ros2 run yellow_line_unet relabel --nur-saeulen
+```
+
+`--no-deps` ist wichtig: Sonst installiert pip ein zweites OpenCV und numpy 2 in die `.venv`,
+und `cv_bridge` funktioniert nicht mehr. Beim ersten Training werden die ImageNet-Gewichte
+des Encoders heruntergeladen. Das neue Modell überschreibt `models/yellow_lines_unet.pt`.
 
 ```bash
 ros2 run yellow_line_unet train --epochs 30
@@ -163,9 +186,6 @@ ros2 run yellow_line_unet train --with-test    # data/test zusätzlich zum Train
 Geometrische Augmentationen werden auf Bild und Masken gemeinsam angewendet, damit sie
 deckungsgleich bleiben. Farbänderungen wirken nur auf das Bild. Masken werden mit
 `INTER_NEAREST` skaliert, damit keine Zwischenwerte entstehen.
-
-`albumentations` wird nur für das Training gebraucht und von `install.sh` nicht installiert
-(`pip install albumentations` in der `.venv`).
 
 ### 3.5 Live-Erkennung: `detect`
 
@@ -392,7 +412,7 @@ die Tabelle sagt, welche gelöscht werden. Das wiederholt sich, bis sich nichts 
 | `has_lane` | Ist ein Ast ein echtes Spurstück? (5.2, Schritt 4) |
 | `clear_until` | Anzahl Punkte vom Anfang, die mindestens `clear_px` von jeder Linie entfernt sind |
 | `aims_at_line` | Liegt im Streifen vor dem Weg ein gelbes Pixel? |
-| `draw_way` | Debug-Bild: Skelett grau, Weg orange mit Kreisen (cyan) alle 0,5 m, Kreuzung roter Kreis + Kreuz, Ausgänge bunt, verworfene Ausgänge dünn rot. Der Parameter `chosen` würde einen Ausgang dick zeichnen, wird aber nirgends übergeben |
+| `draw_way` | Debug-Bild: Skelett grau, Weg orange mit Kreisen (cyan) alle 0,5 m, Kreuzung roter Kreis + Kreuz, Ausgänge bunt, verworfene Ausgänge dünn rot |
 
 ---
 
@@ -405,8 +425,8 @@ einen Lock:
 
 | Thread | Callbacks | Takt |
 |---|---|---|
-| Bild | `on_mask`, `on_overlay` | so schnell, wie Masken kommen (nur das neueste Bild) |
-| Fahren | `on_odom`, `on_timer` | 20 Hz |
+| Bild | `on_mask`, `on_overlay`, `on_detections` | so schnell, wie Masken kommen (nur das neueste Bild) |
+| Fahren | `on_odom`, `on_timer`, `on_turn_around` | 20 Hz |
 
 So blockiert die langsame Bildverarbeitung nie das Fahren.
 
@@ -460,15 +480,15 @@ hinter sich, also außerhalb der Draufsicht.
   endet der Weg dort, wo der Kreis um einen Wegpunkt (Radius bis 2 × `min_radius`)
   verdeckte Fläche berührt, die direkt an die freie Fläche grenzt und keine erkannte Linie
   ist. Kleine Berührstellen (< 0,3 m Randlänge, Box streift eine gesehene Linie) zählen
-  nicht. Auf den 744 Bildern mit Person: Alle 29 Wege, die sich hinter einer Person um mehr
+  nicht. Auf 744 aufgezeichneten Bildern mit Person: Alle 29 Wege, die sich hinter einer Person um mehr
   als 0,15 m verbogen hätten, werden abgeschnitten.
 - Als Wand wäre sie falsch: Eine Person mitten auf der Spur teilt sie dann in zwei Äste, das
   sieht aus wie eine Kreuzung, und der Roboter wählt zufällig einen davon.
 - `find_wall` vermutet keine Wand, wenn hinter den Linienenden etwas verdeckt ist: Dort
   enden die Linien nur scheinbar.
 
-Geprüft offline auf den 744 aufgezeichneten Kamerabildern mit Person (`rosbag2_*`,
-`rosbag_stiege_*`, U-Net und YOLO wie im Betrieb): Der Weg durch die Lücke einer verdeckten
+Geprüft offline auf 744 aufgezeichneten Kamerabildern mit Person (Aufnahmen nicht im
+Repository, U-Net und YOLO wie im Betrieb): Der Weg durch die Lücke einer verdeckten
 Linie verschwindet; Schein-Kreuzungen gibt es 0 (als Wand: 5).
 
 **Liniengedächtnis** (`LinienGedaechtnis`, `line_hold` = 4 s): Wird die Person nicht
@@ -490,9 +510,9 @@ Ausgang der Kreuzung.
 **Gespeicherten Weg kürzen** (`trim_path`, `line_clear` = 0,1 m): Bei jedem Bild in FOLGEN
 und beim Anfahren einer Wand wird der gespeicherte Weg mit den jetzt sichtbaren Linien
 verglichen. Kommt er einer Linie näher als 0,1 m, wird er davor abgeschnitten (Warnung im
-Log, im Debug-Bild rot, Text „Weg gekuerzt“). Vorher blieb ein einmal falsch gespeicherter
-Weg (z.B. durch die Lücke hinter einer Person) bestehen: Der richtige neue Weg war kürzer
-und galt deshalb nicht, und der Roboter fuhr den falschen aus der Spur. `find_way` selbst
+Log, im Debug-Bild rot, Text „Weg gekuerzt“). Sonst bliebe ein einmal falsch gespeicherter
+Weg (z.B. durch die Lücke hinter einer Person) bestehen: Der richtige neue Weg ist oft kürzer
+und gilt deshalb nicht, und der Roboter führe den falschen aus der Spur. `find_way` selbst
 hält 0,2 m (`clear_min`) Abstand, ein richtiger Weg wird also nicht gekürzt.
 
 **Plausibilität** (`deviation`), zusätzlich und **nur solange eine erkannte Person einen
@@ -501,10 +521,9 @@ neue Weg auf den ersten 1,2 m ab dem Roboter (`dev_check_len`) mehr als 0,25 m (
 vom gespeicherten ab, wird er verworfen (Warnung im Log, im Debug-Bild rot, Text „Weg
 verworfen“).
 
-- Ohne verdeckende Person ersetzt jeder neue Weg den alten (wie oben). Vorher galt der Check
-  immer, dann hielt er auch einen falschen oder in der Ferne ungenau gemessenen Weg fest:
-  Richtige neue Wege wurden verworfen, der Roboter fuhr den falschen bis zum Ende und blieb
-  stehen.
+- Ohne verdeckende Person ersetzt jeder neue Weg den alten (wie oben). Ein immer aktiver
+  Check hielte auch einen falschen oder in der Ferne ungenau gemessenen Weg fest: Richtige
+  neue Wege würden verworfen, der Roboter führe den falschen bis zum Ende und bliebe stehen.
 - Geprüft wird nur, soweit der gespeicherte Weg noch reicht (minus 0,3 m). Ist er fast
   abgefahren, wird jeder neue Weg übernommen.
 - Ohne Personenerkennung (nur `spur_folgen.launch.py`) ist der Check nie aktiv.
@@ -536,7 +555,8 @@ Am Wegende (Sackgasse, nichts mehr zu sehen) hält der Roboter. Kommt länger al
 - Es müssen mindestens 2 Ausgänge übrig bleiben.
 - Kreuzungen im Umkreis von 0,8 m um eine erledigte Kreuzung (`visited`) werden ignoriert,
   bis der Roboter seitdem 1,5 m gefahren ist (`revisit_dist`). Kommt er danach zurück
-  (z.B. nach einer Sackgasse), wird dort neu gewählt. Solange eine Wand vermutet wird, werden keine Kreuzungen gespeichert.
+  (z.B. nach einer Sackgasse), wird dort neu gewählt. Solange eine Wand vermutet wird, werden
+  keine Kreuzungen gespeichert.
 
 **Speichern** (`store_junction`): Mittelpunkt und Ausgänge in Odometrie-Koordinaten.
 Ab jetzt werden neu erkannte Wege verworfen.
@@ -706,6 +726,7 @@ Beschreibung aufgeführt. Wird dort ein Standardwert geändert, gilt der Wert au
 | `wall_look` | 2.0 m | dahinter so weit keine Linie |
 | `wall_time` | 1.0 s | mindestens so lange vermuten |
 | `wall_stop` | 0.3 m | so weit vor den Linienenden drehen |
+| `end_turn_time` | 3.0 s | so lange am Wegende ohne neuen Weg stehen, dann um 180° drehen; 0 = aus |
 
 **Wegsuche (`find_way`, fest im Code):** `close` 0,5 m, `lane_len` 0,25 m, `exit_len`
 0,4 m, `merge` 0,3 m, `max_back` 135°, `edge_px` 5 px, `extend` 0,8 m, `clear_min` 0,2 m,
@@ -721,8 +742,11 @@ Beschreibung aufgeführt. Wird dort ein Standardwert geändert, gilt der Wert au
 | `/yellow_lines/overlay` | `sensor_msgs/Image` (bgr8) | aus → ein | detect → spur_folgen |
 | `/yellow_lines/camera_info` | `sensor_msgs/CameraInfo` | aus | detect |
 | `/odom` | `nav_msgs/Odometry` | ein | spur_folgen |
+| `/person_detector/detections` | `vision_msgs/Detection2DArray` | ein | spur_folgen (Verdeckung durch Personen) |
+| `/person_stop/turn_around` | `std_msgs/Bool` | ein | spur_folgen (umdrehen) |
 | `/cmd_vel` | `geometry_msgs/TwistStamped` | aus | spur_folgen |
 | `/lane/birdseye` | `sensor_msgs/Image` (bgr8) | aus | spur_folgen |
+| `/lane/path` | `nav_msgs/Path` (`odom`) | aus | spur_folgen |
 
 ## 10. Grenzen
 

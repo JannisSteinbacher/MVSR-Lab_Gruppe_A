@@ -27,8 +27,8 @@ the map of dynamics, but only if the camera saw the crossing without a break
 between the two passes: a pass missed out of view would make the gap look
 longer than it is and the robot would start into a returning person. "Saw
 the crossing" means the strip ``view_half_width`` m on both sides of the
-path, which every person crossing the path walks through: at 0.25 m a
-walker at 1.35 m/s is in it for ~2.6 images at 7 Hz, enough for the two
+path, which every person crossing the path walks through: at 0.2 m a
+walker at 1.35 m/s is in it for ~2 images at 7 Hz, enough for the two
 detections a pass needs. That is the view from the hold point; from the
 watch point the camera sees the whole zone. Decisions do not need
 that unbroken view: any pass after the last one comes at least the shortest

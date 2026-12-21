@@ -29,8 +29,9 @@ overdue cell may be passed any moment, unless the round it was due in has
 already passed the stretch without it (a cell passed once by chance), and
 intervals below min_period s are the same person turning in a cell. The
 robot may start now if, for every expected pass, its body (moving as
-RobotTiming predicts, slower in curves: drive_effort()) is at least clearance m away along the path within
-time_buffer s of that pass, until its rear has left the stretch. If no
+RobotTiming predicts, slower in curves: drive_effort()) is at least
+clearance m away along the path within time_buffer s of that pass, until
+its rear has left the stretch. If no
 start within one period works, there is no window (KEIN FENSTER): the robot
 can never get through, e.g. a 4 m stretch that the robot needs 24 s for
 while the walker comes every 18 s. Then it asks the lane follower to turn

@@ -80,7 +80,7 @@ def main():
     ap.add_argument('--batch', type=int, default=16)           # Bilder pro Gradientenschritt
     ap.add_argument('--lr', type=float, default=1e-3)          # Start-Lernrate
     ap.add_argument('--val-split', type=float, default=0.15)   # Anteil Validierungsdaten
-    # Zusätzlich die mit "collect -p test:=true" aufgenommenen Bilder verwenden.
+    # Zusätzlich die Bilder in data/test (gleiche Unterordner wie data/) verwenden.
     ap.add_argument('--with-test', action='store_true')
     # parse_known_args: ignoriert unbekannte Argumente (z. B. von ros2 run angehängte --ros-args).
     args, _ = ap.parse_known_args()
@@ -137,7 +137,7 @@ def main():
         tl = 0.0       # aufsummierter Trainings-Loss
         for x, y in train_dl:
             x, y = x.to(dev), y.to(dev)
-            logits = model(x)  # Vorhersage: (B, 1, H, W) Logits
+            logits = model(x)  # Vorhersage: (B, CLASSES, H, W) Logits
             # BCE (pixelweise) + Dice (Überlappung; wichtig, weil Linien nur wenige Pixel sind).
             loss = bce(logits, y) + dice_loss(logits, y)
             opt.zero_grad()   # alte Gradienten löschen

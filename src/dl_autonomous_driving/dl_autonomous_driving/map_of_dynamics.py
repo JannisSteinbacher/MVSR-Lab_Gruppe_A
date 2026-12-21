@@ -234,8 +234,7 @@ class HeldCrossing:
     near: np.ndarray        # nearest point of the walker's line (hold point)
     centre: np.ndarray      # crossing point (Crossing.position)
     seen: float             # last time the map reported it
-    # When the robot decided to drive across (NaN: not decided). Kept by
-    # the speed planner that uses the crossing.
+    # When the robot decided to drive across (NaN: not decided).
     committed: float = math.nan
 
 

@@ -5,12 +5,13 @@ State machine: when the robot drives, waits, and crosses.
                  a crossing learned by the map of dynamics (passed within
                  inactive_time), within detect_distance -> ANFAHREN.
     ANFAHREN     drive to the stop point of the crossing (full speed, the
-                 last slow_distance m at approach_speed), brake there. Stop point: the watch point
-                 (watch_distance m before the walker's line: the camera sees
-                 the whole crossing zone, gaps are learned) while the
-                 crossing is being learned or has no window, the hold point
-                 (hold_distance m before the line) once a window is learned
-                 (VIEL / WENIG ZEIT). If the gap check says go -> ÜBERQUEREN.
+                 last slow_distance m at approach_speed), brake there. Stop
+                 point: the watch point (watch_distance m before the walker's
+                 line: the camera sees the whole crossing zone, gaps are
+                 learned) while the crossing is being learned or has no
+                 window, the hold point (hold_distance m before the line)
+                 once a window is learned (VIEL / WENIG ZEIT). If the gap
+                 check says go -> ÜBERQUEREN.
     BEOBACHTEN   standing at the stop point; the map of dynamics and the
                  crossing watch keep learning; the gap check runs every
                  cycle -> ÜBERQUEREN.

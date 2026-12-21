@@ -5,8 +5,8 @@
   <version>0.1.0</version>
   <description>
     Deep-learning based, camera-only autonomous driving for the TurtleBot3 in
-    the warehouse world (MVSR Lab, approach DL). Currently contains person
-    detection with a pretrained YOLO model.
+    the warehouse world (MVSR Lab, approach DL): person detection with a pretrained
+    YOLO model and the decision when to stop for and drive past persons.
   </description>
   <maintainer email="jannissteinbacher@gmail.com">Jannis Steinbacher</maintainer>
   <license>MIT</license>

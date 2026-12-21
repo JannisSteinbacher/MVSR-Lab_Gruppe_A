@@ -51,9 +51,9 @@ HSV_HIGH = (27, 255, 255)
 # Die gelb-braunen Säulen (H 17-21, S fast immer 255) verdecken Bodenlinien. Das U-Net
 # erkennt sie bewusst nicht als Linie; hinter einer Säule entsteht dann eine Lücke in der
 # Linie, durch die die Wegsuche einen Schein-Ausgang findet. Deshalb werden Säulen per
-# Farbe erkannt und zählen immer als Linie/Wand (merge_pillars). Früher nur, wenn sie im
-# Kamerabild eine Linie berührten; das hing aber vom Blickwinkel ab: Beim Vorbeifahren
-# wurde eine Säule plötzlich ignoriert, ihre Fläche galt als freier Boden und der Weg sprang.
+# Farbe erkannt und zählen immer als Linie/Wand (merge_pillars), auch wenn sie im Kamerabild
+# keine Linie berühren: Das hinge vom Blickwinkel ab, beim Vorbeifahren würde eine Säule
+# plötzlich als freier Boden gelten und der Weg springen.
 # S >= 200: Kartons (H~19, S~85-165) fallen raus.
 PILLAR_LOW = (17, 200, 40)
 PILLAR_HIGH = (21, 255, 255)

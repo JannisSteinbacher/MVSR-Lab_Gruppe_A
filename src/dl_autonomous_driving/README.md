@@ -194,9 +194,9 @@ der Übergang zwischen zwei Besuchen frei war (kürzeste von mind. 2 Zeiten).
 
 - **Beobachtungspunkt** (`watch_distance` 0,9 m), solange die Kreuzung gelernt wird. Die
   Kamera sieht dort etwa ±0,5 m um den Weg, und die Füße sind im Bild. Bei 0,5 m verpasste
-  sie die meisten Durchgänge, und der Roboter blieb im LERNEN hängen. Früher waren es 1,2 m. In Gazebo lag vor einer Kreuzung
-  aber eine Kurve der Spur: Der Roboter stand dort noch schräg, die Laufline lag
-  außerhalb des Bilds, und er wartete für immer auf den ersten Durchgang. Näher dran
+  sie die meisten Durchgänge, und der Roboter blieb im LERNEN hängen. Bei 1,2 m kann vor der
+  Kreuzung noch eine Kurve der Spur liegen: Der Roboter steht dann schräg, die Laufline liegt
+  außerhalb des Bilds, und er wartet für immer auf den ersten Durchgang. Näher dran
   zeigt er schon auf die Kreuzung.
 - **Haltepunkt** (`hold_distance` 0,55 m), sobald ein Zeitfenster gelernt ist. Von hier ist
   der Weg über die Kreuzung kurz genug (etwa 5,4 s) für die lange Lücke der Pendlerin
@@ -247,7 +247,7 @@ Eine **Lücke** ist die Zeit von einem Durchgang in eine Richtung bis zum nächs
 (egal wer, egal wohin). Sie ist genau die Zeit, die der Roboter nach so einem Durchgang hat.
 Lücken werden in der Map of Dynamics gespeichert (`record_gap`, je Zelle und
 Richtungsklasse, mit der Karte gesichert), aber **nur**, wenn die Kamera zwischen beiden
-Durchgängen ununterbrochen den Streifen ±0,25 m um den Weg gesehen hat. Ein verpasster
+Durchgängen ununterbrochen den Streifen ±0,2 m um den Weg gesehen hat. Ein verpasster
 Durchgang ließe die Lücke länger erscheinen, als sie ist, und der Roboter würde in die
 zurückkehrende Person fahren. Eine Pause von mehr als 0,6 s zwischen zwei
 Detektionsnachrichten unterbricht die Beobachtung ebenfalls.
@@ -273,9 +273,9 @@ Die Strecke reicht bis das **Heck** die Zone (0,45 m hinter der Laufline) verlas
 **Zusatzzeit** wird bei jeder Überquerung gemessen (Startbefehl bis Heck aus der Zone, per
 Odometrie). Sie deckt ab, dass zwischen Befehl und Bewegung Zeit vergeht. **Kurven** zählen
 als längere Strecke (`drive_effort`): Die Spurfolge fährt dort nur
-`v_max / (1 + curve_slowdown · |Krümmung|)`, gemessen 0,14–0,17 statt 0,22 m/s. Früher steckte
-das in der Zusatzzeit; nach zwei Überquerungen in einer Kurve war dann das knappe Fenster der
-Pendlerin um 0,1–0,3 s zu kurz, und der Roboter fuhr nie los. An Kreuzungen zählt der Median der
+`v_max / (1 + curve_slowdown · |Krümmung|)`, gemessen 0,14–0,17 statt 0,22 m/s. In der
+Zusatzzeit darf das nicht stecken: Nach zwei Überquerungen in einer Kurve wäre das knappe
+Fenster der Pendlerin sonst um 0,1–0,3 s zu kurz, und der Roboter führe nie los. An Kreuzungen zählt der Median der
 letzten 8 Werte (ein Ausreißer aus einer Kurve würde sonst ein knappes Fenster dauerhaft
 sperren), auf gemeinsamen Stücken (4.9) der größte; bis zur ersten Messung gilt
 `initial_extra` (0,5 s). Wird eine Überquerung durch einen Notstopp unterbrochen, zählt
@@ -332,7 +332,7 @@ Spielraum(d) = kürzeste Lücke nach Richtung d − Zeit der Person in der Zone 
 | **VIEL ZEIT** | jede gesehene Richtung hat Spielraum ≥ 3 s | warten, bis die Person wieder weg ist (Zone 1 s frei), dann fahren |
 | **WENIG ZEIT** | nur manche Richtungen haben Spielraum ≥ 0 | auf einen Durchgang in so eine Richtung warten (Richtung der langen Pause), dann sofort fahren |
 | **KEIN FENSTER** | alle Richtungen gelernt, keine reicht | am Beobachtungspunkt warten |
-| **UNGENUTZT** | seit 40 s kein Durchgang und niemand näher als 0,75 m | rüberfahren |
+| **UNGENUTZT** | seit 40 s kein Durchgang, niemand im Umkreis von 4 m und niemand näher als 0,75 m am Kreuzungspunkt gesehen | rüberfahren |
 
 Von VIEL nach WENIG wechselt der Modus sofort (vorsichtiger), zurück erst mit 0,5 s mehr
 Spielraum. `gap.modus: viel | wenig` erzwingt einen Modus, sobald ein Fenster gelernt ist
@@ -362,8 +362,8 @@ biegt wieder ab. Sie ist 4–5-mal so schnell wie der Roboter und holt ihn von h
 wo die Kamera nichts sieht. Deshalb gilt dort:
 
 - **Nie auf dem Stück anhalten.** Der Roboter hält davor (Beobachtungs- bzw. Haltepunkt wie
-  bei Kreuzungen, zum Lernen aber 1,2 m: `stretch.watch_distance`) und fährt nur hinein, wenn er wieder draußen ist, bevor jemand an seiner
-  Stelle sein kann. Ist er drin, begrenzt nur noch der Notstopp die Geschwindigkeit;
+  bei Kreuzungen, zum Lernen aber 1,2 m: `stretch.watch_distance`) und fährt nur hinein,
+  wenn er wieder draußen ist, bevor jemand an seiner Stelle sein kann. Ist er drin, begrenzt nur noch der Notstopp die Geschwindigkeit;
   Kreuzungen auf dem Stück (z. B. die Ecke) sind Teil davon und kein eigenes Ziel.
 - **Erkennen:** Wegpunkte (Weg der Spurfolge, um 3 m geradeaus verlängert), deren Zellen in
   den letzten 40 s von jemandem in Wegrichtung (±45°, beide Richtungen) begangen wurden,
@@ -473,7 +473,7 @@ Abschnitte `mod` (Karte, Speicherdatei
 | | `modus` | `auto` |
 | | `inactive_time`, `near_radius`, `approach_speed` | 40 s, 4.0 m, 1.35 m/s |
 | `watch` | `half_width`, `pass_reach`, `min_gap`, `max_gap` | 0.45 m, 1.0 m, 0.5 s, 30 s |
-| | `max_frame_gap`, `view_half_width` | 0.6 s, 0.25 m |
+| | `max_frame_gap`, `view_half_width` | 0.6 s, 0.2 m |
 | | `pass_min_hits`, `min_pass_speed` | 2, 0.3 m/s |
 | | `match_radius`, `forget_time`, `gap_radius`, `refine_rate` | 0.75 m, 10 s, 0.5 m, 0.5 |
 | | `takt_tolerance`, `activity_radius` | 1.0 s, 0.75 m |
@@ -492,7 +492,7 @@ Abschnitte `mod` (Karte, Speicherdatei
 |---|---|---|
 | `/camera/image_raw` | `sensor_msgs/Image` | Gazebo → person_detector |
 | `/camera/camera_info` | `sensor_msgs/CameraInfo` | Gazebo → person_detector, person_stop |
-| `/person_detector/detections` | `vision_msgs/Detection2DArray` | person_detector → person_stop |
+| `/person_detector/detections` | `vision_msgs/Detection2DArray` | person_detector → person_stop, spur_folgen (Verdeckung) |
 | `/person_detector/debug_image` | `sensor_msgs/Image` | person_detector → person_stop (Statusbild) |
 | `/odom` | `nav_msgs/Odometry` | Gazebo → person_stop |
 | `/cmd_vel_lane` | `geometry_msgs/TwistStamped` | spur_folgen → person_stop |
@@ -519,19 +519,19 @@ reiner Dateiname im Parameter `model` wird dort gesucht.
 
 Während der Entwicklung wurde die Logik in einer kinematischen Szenario-Simulation geprüft
 (Roboter, Personen mit den Wegpunkten aus `warehouse.world`, 60°-Kamera mit 7 Hz, Rauschen
-und Aussetzern). Simulation und Unit-Tests sind seit dem 20.12.2026 nicht mehr im
-Repository.
+und Aussetzern). Sie ist nicht Teil der Abgabe.
 
-In der Szenario-Simulation bleibt zwischen Roboter und Person immer mindestens 0,3 m
-(Pendlerin 0,28–0,45 m, Rundgängerin 0,29–0,40 m; der kleinste Wert, während der Roboter
-am Beobachtungspunkt steht und sie vor ihm vorbeigeht). Auf gemeinsamen Stücken sind es
-0,94–2,14 m.
+Dort bleibt zwischen Roboter und Person immer mindestens 0,28 m (Pendlerin 0,28–0,45 m,
+Rundgängerin 0,29–0,40 m; der kleinste Wert, während der Roboter am Beobachtungspunkt steht
+und sie vor ihm vorbeigeht). Auf gemeinsamen Stücken sind es 0,94–2,14 m.
+
+Die Messungen in der vollständigen Gazebo-Simulation stehen in der
+[Haupt-README](../../README.md), Abschnitt 8.
 
 ## 11. Grenzen und offene Punkte
 
-- **Noch nicht in Gazebo abgenommen.** Geprüft sind die Logik in der kinematischen
-  Szenario-Simulation und ein kurzer Lauf des Knotens mit echten Nachrichten. Ein Lauf im
-  Simulator mit Auswertung des Mindestabstands (Ground Truth nur zur Auswertung) steht aus.
+- **Kontakte in Gazebo:** Anders als in der Szenario-Simulation kam es in den gemessenen
+  Gazebo-Läufen noch zu Berührungen mit Personen (Haupt-README, Abschnitt 8).
 - **Sicht am Haltepunkt:** Dort sieht die Kamera nur ±0,26 m um den Weg. Ein Durchgang mit
   1,35 m/s liegt in etwa 2–3 Bildern. Verpasst der Detector beide, startet der Roboter in
   diesem Zyklus nicht (sicher), lernt aber dort auch nichts.

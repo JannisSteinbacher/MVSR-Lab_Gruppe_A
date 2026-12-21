@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Readiness checks for Gazebo Harmonic + ROS 2 Jazzy (no fixed startup sleeps).
 
-Crucial: query /world/<world>/scene/info for models. The `gz model -w ...
---list` variant used previously could fail on this installation even while the
-marker was present, deadlocking the warehouse -> marker mover -> TurtleBot
-sequence. Scene/info is also the actual API that the user verified working.
+Models are queried through /world/<world>/scene/info: `gz model -w ... --list`
+can fail even while the marker is present, which would deadlock the
+warehouse -> marker mover -> TurtleBot sequence.
 """
 
 import argparse
@@ -27,8 +26,7 @@ def command_output(args, timeout=6.0):
 def gazebo_state(world):
     """Return (scene_responded, set_pose_available, model_names).
 
-    Use Gazebo Transport itself, not ROS topic discovery or `gz model -w`.
-    This is the same scene service that correctly reported marker 8 in Gazebo.
+    Uses Gazebo Transport itself, not ROS topic discovery or `gz model -w`.
     """
     services = command_output(['gz', 'service', '-l'], timeout=5.0)
     scene_service = f'/world/{world}/scene/info'
