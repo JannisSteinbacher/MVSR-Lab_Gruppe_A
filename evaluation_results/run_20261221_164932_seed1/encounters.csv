@@ -1,0 +1,13 @@
+time_s,walker,min_gap_m,robot_speed_at_min,state_at_min
+17.78,warehouse_walker,1.123,0.116,ANFAHREN
+34.78,warehouse_walker,0.25,0.176,ÜBERQUEREN
+48.21,warehouse_walker,0.04,0.219,FAHREN
+156.52,warehouse_walker,1.035,0.0,BEOBACHTEN
+174.44,warehouse_walker,0.901,0.0,BEOBACHTEN
+195.95,warehouse_walker,0.447,0.12,ANFAHREN
+214.36,warehouse_walker,0.446,0.0,BEOBACHTEN
+233.38,warehouse_walker,0.325,0.013,FAHREN
+251.46,warehouse_walker,0.339,0.002,FAHREN
+269.44,warehouse_walker,0.346,0.009,FAHREN
+287.41,warehouse_walker,0.336,0.009,FAHREN
+305.41,warehouse_walker,0.621,0.003,FAHREN

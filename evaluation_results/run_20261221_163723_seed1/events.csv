@@ -1,0 +1,37 @@
+time_s,event,x,y,detail
+0.0,start,8.47,4.0,
+15.86,emergency_stop,5.52,4.12,Notstopp: Person 4 vor dem Roboter
+17.24,emergency_stop,5.45,4.123,Notstopp: Person 4 vor dem Roboter
+47.14,collision_moving,3.236,0.286,"warehouse_walker, robot 0.22 m/s, FAHREN"
+154.6,emergency_stop,3.252,-1.3,Notstopp: Person 24 vor dem Roboter
+157.1,emergency_stop,3.247,-1.181,Notstopp: Person 26 vor dem Roboter
+157.54,emergency_stop,3.247,-1.181,Notstopp: Person 27 vor dem Roboter
+172.75,emergency_stop,3.247,-1.181,Notstopp: Person 32 vor dem Roboter
+173.8,emergency_stop,3.246,-1.17,Notstopp: Person 31 vor dem Roboter
+175.59,emergency_stop,3.241,-0.976,Notstopp: Person 36 vor dem Roboter
+176.51,emergency_stop,3.239,-0.878,Notstopp: Person 39 vor dem Roboter
+196.45,emergency_stop,3.215,2.699,Notstopp: Person 41 vor dem Roboter
+197.25,emergency_stop,3.215,2.711,Notstopp: Person 42 vor dem Roboter
+215.02,emergency_stop,3.217,2.812,Notstopp: Person 44 vor dem Roboter
+216.31,emergency_stop,3.217,2.812,Notstopp: Person 44 vor dem Roboter
+233.01,emergency_stop,3.217,2.812,Notstopp: Person 47 vor dem Roboter
+234.3,emergency_stop,3.217,2.812,Notstopp: Person 47 vor dem Roboter
+251.0,emergency_stop,3.217,2.812,Notstopp: Person 50 vor dem Roboter
+252.31,emergency_stop,3.217,2.812,Notstopp: Person 50 vor dem Roboter
+269.01,emergency_stop,3.217,2.812,Notstopp: Person 53 vor dem Roboter
+270.32,emergency_stop,3.217,2.812,Notstopp: Person 53 vor dem Roboter
+287.01,emergency_stop,3.217,2.812,Notstopp: Person 56 vor dem Roboter
+288.32,emergency_stop,3.217,2.812,Notstopp: Person 56 vor dem Roboter
+305.01,emergency_stop,3.217,2.812,Notstopp: Person 59 vor dem Roboter
+306.31,emergency_stop,3.217,2.812,Notstopp: Person 59 vor dem Roboter
+323.02,emergency_stop,3.217,2.812,Notstopp: Person 62 vor dem Roboter
+324.32,emergency_stop,3.217,2.812,Notstopp: Person 62 vor dem Roboter
+341.0,emergency_stop,3.217,2.812,Notstopp: Person 65 vor dem Roboter
+342.3,emergency_stop,3.217,2.812,Notstopp: Person 65 vor dem Roboter
+359.55,emergency_stop,4.562,4.328,Notstopp: Person 69 vor dem Roboter
+360.44,emergency_stop,4.563,4.328,Notstopp: Person 71 vor dem Roboter
+374.3,emergency_stop,3.411,2.881,Notstopp: Person 73 vor dem Roboter
+388.9,emergency_stop,3.248,1.007,Notstopp: Person 77 vor dem Roboter
+390.5,emergency_stop,3.248,0.995,Notstopp: Person 78 vor dem Roboter
+443.3,emergency_stop,-0.323,-4.199,Notstopp: Person 82 vor dem Roboter
+447.4,emergency_stop,-0.754,-4.198,Notstopp: Person 83 vor dem Roboter

@@ -1,0 +1,4 @@
+time_s,waited_s,reason,duration_s,min_gap_m,emergency_stop
+20.34,4.68,Stück frei (Takt 18.0 s),18.53,0.25,True
+177.72,23.24,Lücke nach rechts: 15.2 s >= 8.0 s,7.58,1.228,True
+219.49,17.94,Übergang noch 13.0 s frei >= 12.9 s,12.68,1.342,False

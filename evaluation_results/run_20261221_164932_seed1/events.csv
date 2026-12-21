@@ -1,0 +1,13 @@
+time_s,event,x,y,detail
+0.0,start,8.468,4.0,
+18.1,emergency_stop,5.487,4.126,Notstopp: Person 5 vor dem Roboter
+19.48,emergency_stop,5.414,4.129,Notstopp: Person 5 vor dem Roboter
+20.42,emergency_stop,5.412,4.13,Notstopp: Person 6 vor dem Roboter
+156.76,emergency_stop,3.236,-1.325,Notstopp: Person 19 vor dem Roboter
+159.36,emergency_stop,3.233,-1.191,Notstopp: Person 24 vor dem Roboter
+159.78,emergency_stop,3.233,-1.191,Notstopp: Person 25 vor dem Roboter
+175.05,emergency_stop,3.233,-1.191,Notstopp: Person 28 vor dem Roboter
+177.32,emergency_stop,3.231,-1.04,Notstopp: Person 29 vor dem Roboter
+177.84,emergency_stop,3.231,-1.033,Notstopp: Person 32 vor dem Roboter
+198.56,emergency_stop,3.214,2.492,Notstopp: Person 37 vor dem Roboter
+217.54,emergency_stop,3.215,2.719,Notstopp: Person 40 vor dem Roboter

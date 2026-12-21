@@ -1,0 +1,42 @@
+{
+  "run": "run_20261221_163723_seed1",
+  "date": "2026-12-21 16:37:23",
+  "seed": 1,
+  "version": "19f8de7-dirty",
+  "success": false,
+  "failed": [
+    "course_not_completed",
+    "person_touched",
+    "stood_too_long"
+  ],
+  "end_reason": "time_limit",
+  "duration_s": 600.0,
+  "completion_time_s": null,
+  "course_coverage": 0.866,
+  "section_coverage": {
+    "upper_right": 0.983,
+    "right": 0.988,
+    "lower_right": 1.0,
+    "lower_mid": 1.0,
+    "lower_left": 0.036,
+    "left": 0.965,
+    "upper_left": 0.946
+  },
+  "distance_m": 67.99,
+  "mean_speed_moving": 0.182,
+  "standing_time_s": 227.2,
+  "longest_standstill_s": 143.1,
+  "min_person_gap_m": 0.0,
+  "collisions_robot_moving": 1,
+  "collisions_robot_standing": 0,
+  "encounters": 24,
+  "crossings": 7,
+  "mean_wait_s": 29.3,
+  "max_wait_s": 143.7,
+  "emergency_stops": 34,
+  "line_touches": 0,
+  "distance_on_line_m": 0.0,
+  "min_line_clearance_m": 0.057,
+  "lane_offset_rms_m": 0.088,
+  "lane_offset_max_m": 0.27
+}
