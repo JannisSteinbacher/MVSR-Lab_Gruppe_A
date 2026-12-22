@@ -168,13 +168,18 @@ python3 -c "import cv2; print(cv2.__version__)"
 
 ### 4.3 Project
 
-Get the code (`git clone https://github.com/JannisSteinbacher/MVSR-Lab.git`,
-or unpack the submitted `.zip`), open a terminal in the repository root and
-run:
+Unpack the submitted `.zip` to a folder of your choice (a path without spaces
+is safest), open a terminal in the unpacked folder (the one that contains
+`install.sh`; this is the repository root) and run:
 
 ```bash
+unzip MVSR-Lab.zip -d ~/MVSR-Lab    # file name as submitted; adjust the path
+cd ~/MVSR-Lab                       # if the zip has a top-level folder, cd into it
 bash install.sh
 ```
+
+The zip already contains the trained U-Net, so no git access or training is
+needed; only `yolo11s.pt` is downloaded during the installation.
 
 `install.sh` (safe to re-run) does the following:
 
@@ -343,7 +348,7 @@ Limits and course sections are in
 `colcon build` after changing it, or pass it with `evaluation_file:=`).
 
 **Result files.** Each run gets a folder `run_<date>_<time>_seed<seed>/` with
-`summary.json` (all numbers and the git version), `trace.csv` (10 Hz: true
+`summary.json` (all numbers; the git version is empty when the code comes from a zip), `trace.csv` (10 Hz: true
 pose, speed, state, distances, lane offset), `events.csv` (collisions, touched
 lines, emergency stops), `crossings.csv` (waiting time, reason to go,
 duration, smallest distance per crossing) and `encounters.csv` (every time a
